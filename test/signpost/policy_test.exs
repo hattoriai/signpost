@@ -63,6 +63,44 @@ defmodule Signpost.PolicyTest do
       end
     end
 
+    test "a class that differs from * only in the defaults still gets its group" do
+      # As indie.camera: AI search bots read the pages about the site, and
+      # nothing else; everyone else reads everything.
+      policy =
+        Policy.new(
+          defaults: [search: true, ai_input: false, ai_train: false],
+          paths: [
+            {"/", ai_input: true, markdown: true},
+            {"/about", ai_input: true, markdown: true}
+          ],
+          disallow: ["/settings"]
+        )
+
+      robots = Policy.robots(policy)
+      parsed = Parser.parse(robots)
+
+      assert Parser.allowed?(parsed, "Googlebot", "/stories/1")
+      refute Parser.allowed?(parsed, "OAI-SearchBot", "/stories/1")
+      assert Parser.allowed?(parsed, "OAI-SearchBot", "/about")
+      assert robots =~ "Content-Signal: search=yes, ai-input=yes, ai-train=no"
+      assert Policy.lint(policy) == []
+    end
+
+    test "leaves out the lines the shorter rules already say" do
+      policy =
+        Policy.new(
+          defaults: [search: true, ai_input: false, ai_train: false],
+          paths: [{"/about", ai_input: true, markdown: true}],
+          disallow: ["/settings"]
+        )
+
+      everyone = policy |> Policy.robots() |> String.split("\n\n") |> hd()
+
+      assert everyone ==
+               "User-agent: *\nContent-Signal: search=yes, ai-input=no, ai-train=no\nAllow: /\n" <>
+                 "Disallow: /settings$\nDisallow: /settings?\nDisallow: /settings.md$"
+    end
+
     test "a group that may read some paths says yes to its own use there" do
       user = UserSite |> Policy.fetch() |> Policy.robots()
 

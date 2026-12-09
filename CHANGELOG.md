@@ -7,6 +7,22 @@ and Signpost follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.1]
+
+### Fixed
+
+- robots.txt: a group of AI search bots, or of training bots, that
+  differs from `User-agent: *` only in the defaults now gets its group.
+  Before, a policy such as `defaults ai_input: false` with a few pages
+  open to AI search left the group out, and those bots read the whole
+  site under `*`. Found by moving indie.camera to Signpost.
+- robots.txt leaves out the lines that shorter rules already say.
+
+### Added
+
+- `url: {module, function}`, such as `{MyAppWeb.Endpoint, :url}`, for
+  absolute links from the endpoint's configuration instead of the request.
+
 ## [0.1.0]
 
 ### Added

@@ -212,6 +212,20 @@ defmodule SignpostTest do
     end
   end
 
+  test "the site's address can come from a function, as the endpoint's" do
+    opts = Signpost.init(policy: Signpost.TestPolicy, url: {SignpostTest, :site_url})
+    conn = Plug.Test.conn(:get, "/about") |> Signpost.call(opts) |> TestSite.pages([])
+
+    assert [~s(<https://site.example/about.md>; rel="alternate"; type="text/markdown")] =
+             get_resp_header(conn, "link")
+
+    assert_raise ArgumentError, ~r/url is a string or/, fn ->
+      Signpost.init(policy: Signpost.TestPolicy, url: 42)
+    end
+  end
+
+  def site_url, do: "https://site.example/"
+
   describe "the cache time of robots.txt and llms.txt" do
     test "is one hour by default" do
       for path <- ["/robots.txt", "/llms.txt"] do
