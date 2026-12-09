@@ -17,7 +17,8 @@ and Signpost follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Signpost`, a plug: pages as Markdown at their `.md` address and on
   `Accept: text/markdown` (by q-value, with `Vary` and 406), the
   alternate `Link` header and `<link>` tag, the canonical `Link` on the
-  Markdown, and `robots.txt` and `llms.txt` from the policy.
+  Markdown, and `robots.txt` and `llms.txt` from the policy, with a
+  `Cache-Control` of one hour that `cache_control:` changes.
 - `Signpost.Markdown`: HTML into Markdown, from `<main>`, without
   navigation, scripts or what you mark to skip.
 - `Signpost.Check`: the rules of the agent visibility checker, held to

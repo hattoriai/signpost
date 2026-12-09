@@ -110,6 +110,30 @@ defmodule SignpostTest do
     end
   end
 
+  describe "the cache time of robots.txt and llms.txt" do
+    test "is one hour by default" do
+      for path <- ["/robots.txt", "/llms.txt"] do
+        assert get_resp_header(get(path), "cache-control") == ["public, max-age=3600"]
+      end
+    end
+
+    test "is the app's to choose, or to leave to its own plug" do
+      for {value, expected} <- [{"public, max-age=300", "public, max-age=300"}, {false, nil}] do
+        opts = Signpost.init(policy: Signpost.TestPolicy, cache_control: value)
+        conn = Signpost.call(Plug.Test.conn(:get, "/robots.txt"), opts)
+        sent = Enum.find_value(conn.resp_headers, fn {k, v} -> k == "cache-control" && v end)
+        # Without a value of its own, Plug's default stands.
+        if expected, do: assert(sent == expected), else: refute(sent =~ "public")
+      end
+    end
+
+    test "is a string or false" do
+      assert_raise ArgumentError, ~r/cache_control/, fn ->
+        Signpost.init(policy: Signpost.TestPolicy, cache_control: 3600)
+      end
+    end
+  end
+
   test "serves robots.txt from the policy, and llms.txt" do
     robots = get("/robots.txt")
     assert ["text/plain" <> _] = get_resp_header(robots, "content-type")

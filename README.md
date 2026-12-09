@@ -178,7 +178,32 @@ does. Tools that fetch a page because a person asked for it
 `Google-Extended` stops Gemini training, but not AI Overviews in Google
 Search, which follow Googlebot.
 
-## Web servers and caches
+## LiveView
+
+A LiveView page works as any other page. An agent asks for it over plain
+HTTP, without JavaScript or a WebSocket, so it gets the first render, the
+one the endpoint sends before the page connects. Signpost turns that
+render into Markdown.
+
+What is not in that render, an agent does not see:
+
+* data loaded only `if connected?(socket)`;
+* `assign_async/3` and `start_async/3`: they start only when the page
+  connects, so the first render has their loading state;
+* what appears only after an event, such as a tab or a "show more".
+
+Load the content that agents should read in `mount/3` or
+`handle_params/3` without those conditions. The `server_html` check
+fails on a page whose first render has too little text.
+
+
+`/robots.txt` and `/llms.txt` cannot be fingerprinted as assets are:
+crawlers always ask for the same address. Their cache time is the
+longest time a crawler can read your old policy after a deploy. Signpost
+sends `Cache-Control: public, max-age=3600`; change it with
+`cache_control:`, or set it to `false` to leave it to your own plug. A
+CDN may keep a longer copy by its own rules, so purge both paths after a
+change to the policy.
 
 Signpost sends one `Vary: Accept, Accept-Encoding` line, so that Bandit
 and Cowboy, which add `Vary: accept-encoding` when they compress, have

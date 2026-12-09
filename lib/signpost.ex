@@ -43,8 +43,19 @@ defmodule Signpost do
       Default: `true`.
     * `:robots` - whether to serve `/robots.txt` from the policy.
       Default: `true`. Set it to `false` to serve your own.
+    * `:cache_control` - the `Cache-Control` of `/robots.txt` and
+      `/llms.txt`. Default: `"public, max-age=3600"`. A string replaces
+      it; `false` sends none, for an app whose own plug sets it.
 
   ## Web servers and caches
+
+  `/robots.txt` and `/llms.txt` keep the same address when they change,
+  so they cannot be fingerprinted as assets are: the cache time is the
+  longest time a crawler can read the old policy after a deploy. The
+  default, one hour, keeps them cheap to serve and a change quick to
+  arrive. A CDN may keep its own copy longer, by its own rules: purge
+  both paths after a change to the policy. Crawlers keep a copy too;
+  Google keeps robots.txt for up to a day.
 
   Signpost sends one `Vary: Accept, Accept-Encoding` line. Bandit and
   Cowboy then see `Accept-Encoding` already there when they compress, and
@@ -60,11 +71,25 @@ defmodule Signpost do
   alias Signpost.Negotiation
   alias Signpost.Paths
 
-  @defaults [policy: nil, url: nil, not_acceptable: :status, head_link: true, robots: true]
+  @defaults [
+    policy: nil,
+    url: nil,
+    not_acceptable: :status,
+    head_link: true,
+    robots: true,
+    cache_control: "public, max-age=3600"
+  ]
 
   @impl Plug
   def init(opts) do
     opts = Keyword.validate!(opts, @defaults)
+
+    unless opts[:cache_control] == false or is_binary(opts[:cache_control]),
+      do:
+        raise(
+          ArgumentError,
+          "cache_control is a Cache-Control value or false, not #{inspect(opts[:cache_control])}"
+        )
 
     unless opts[:policy],
       do:
@@ -84,10 +109,10 @@ defmodule Signpost do
 
     cond do
       path == "/robots.txt" and opts.robots ->
-        text(conn, Signpost.Policy.robots(policy))
+        text(conn, Signpost.Policy.robots(policy), opts)
 
       path == "/llms.txt" and policy.llms_txt != nil ->
-        text(conn, llms_txt_text(policy.llms_txt))
+        text(conn, llms_txt_text(policy.llms_txt), opts)
 
       page = markdown_page(path, policy) ->
         conn |> serve_page(page, opts) |> as_markdown(opts, vary?: false)
@@ -260,8 +285,12 @@ defmodule Signpost do
     "#{conn.scheme}://#{conn.host}#{port}"
   end
 
-  defp text(conn, body) do
+  defp put_cache_control(conn, false), do: conn
+  defp put_cache_control(conn, value), do: put_resp_header(conn, "cache-control", value)
+
+  defp text(conn, body, opts) do
     conn
+    |> put_cache_control(opts.cache_control)
     |> put_resp_content_type("text/plain")
     |> send_resp(200, body)
     |> halt()
