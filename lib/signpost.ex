@@ -36,8 +36,10 @@ defmodule Signpost do
     * `:policy` - a module that uses `Signpost.Policy`, a
       `%Signpost.Policy{}`, or `{module, function}` for a policy that
       depends on the request. Required. See "A policy for each host".
-    * `:url` - the site's address, as `"https://example.com"`, for
-      absolute links. Default: the request's scheme, host and port.
+    * `:url` - the site's address, for absolute links: a string, as
+      `"https://example.com"`, or `{module, function}`, called with no
+      arguments on each request, as `{MyAppWeb.Endpoint, :url}`. Default:
+      the request's scheme, host and port.
     * `:not_acceptable` - `:status` (the default) answers 406 when the
       client accepts neither type; `:html` answers with the HTML.
     * `:head_link` - whether to add the `<link>` to the HTML's `<head>`.
@@ -99,6 +101,13 @@ defmodule Signpost do
   @impl Plug
   def init(opts) do
     opts = Keyword.validate!(opts, @defaults)
+
+    case opts[:url] do
+      nil -> :ok
+      url when is_binary(url) -> :ok
+      {module, function} when is_atom(module) and is_atom(function) -> :ok
+      other -> raise ArgumentError, "url is a string or {module, function}, not #{inspect(other)}"
+    end
 
     unless opts[:cache_control] == false or is_binary(opts[:cache_control]),
       do:
@@ -341,6 +350,9 @@ defmodule Signpost do
   end
 
   defp base_url(_conn, %{url: url}) when is_binary(url), do: String.trim_trailing(url, "/")
+
+  defp base_url(_conn, %{url: {module, function}}),
+    do: module |> apply(function, []) |> String.trim_trailing("/")
 
   defp base_url(conn, _opts) do
     port =

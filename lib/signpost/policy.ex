@@ -451,8 +451,10 @@ defmodule Signpost.Policy do
   end
 
   # A path for each rule, and for what lies below a named segment.
+  # The defaults' own sample: a path no rule names, so that a class that
+  # differs from `*` only in the defaults still gets its group.
   defp sample_paths(policy) do
-    ["/" | Enum.map(policy.rules, &sample(&1.pattern))] ++
+    ["/", "/signpost-default-sample" | Enum.map(policy.rules, &sample(&1.pattern))] ++
       for rule <- policy.rules, {_line, path} <- below(rule.pattern), do: path
   end
 
@@ -466,12 +468,26 @@ defmodule Signpost.Policy do
       policy.rules
       |> Enum.sort_by(&specificity(&1.pattern))
       |> Enum.flat_map(fn rule ->
-        verb = verb(policy, class, sample(rule.pattern))
+        # Without this rule, the shorter ones give the answer: when it is the
+        # same, the rule's lines say nothing, and are left out.
+        without = %{policy | rules: List.delete(policy.rules, rule)}
+        path = sample(rule.pattern)
+        verb = verb(policy, class, path)
 
+        own =
+          if verb == verb(without, class, path),
+            do: [],
+            else: Enum.map(robots_paths(rule.pattern), &"#{verb}: #{&1}")
+
+        # The rule's own lines match the paths below it too ("/*$" matches
+        # "/a/b"): where those paths get another answer, a longer line says so.
         below =
-          for {line, path} <- below(rule.pattern), do: "#{verb(policy, class, path)}: #{line}"
+          for {line, below_path} <- below(rule.pattern),
+              own != [],
+              verb(policy, class, below_path) != verb,
+              do: "#{verb(policy, class, below_path)}: #{line}"
 
-        Enum.map(robots_paths(rule.pattern), &"#{verb}: #{&1}") ++ below
+        own ++ below
       end)
 
     llms = if base == "Disallow: /" and class == :ai_search, do: ["Allow: /llms.txt"], else: []
