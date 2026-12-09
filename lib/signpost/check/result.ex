@@ -6,7 +6,7 @@ defmodule Signpost.Check.Result do
 
   @type t :: %__MODULE__{
           rule: atom(),
-          status: :pass | :warn | :fail,
+          status: :pass | :warn | :fail | :skip,
           detail: String.t(),
           fix: String.t() | nil
         }

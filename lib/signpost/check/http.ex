@@ -1,8 +1,11 @@
 defmodule Signpost.Check.HTTP do
   @moduledoc """
-  The fetch function of `Signpost.Check` over HTTP, with Erlang's `:httpc`:
-  no dependency. HTTPS is verified against the operating system's
-  certificates. Redirects are not followed, as the checks expect.
+  The fetch function of `Signpost.Check` over HTTP, with Mint. It keeps
+  every header line as the server sent it: Bandit, for one, sends a second
+  `vary` line when it compresses, and a client that keeps only one of them
+  would report `Vary: Accept` missing. HTTPS is verified against the
+  operating system's certificates. Redirects are not followed, as the
+  checks expect.
   """
 
   @timeout 15_000
@@ -11,37 +14,53 @@ defmodule Signpost.Check.HTTP do
   @spec fetch(:get | :head, String.t(), [{String.t(), String.t()}]) ::
           {:ok, Signpost.Check.response()} | {:error, term()}
   def fetch(method, url, headers) do
-    {:ok, _} = Application.ensure_all_started([:inets, :ssl])
+    uri = URI.parse(url)
+    scheme = if uri.scheme == "https", do: :https, else: :http
+    path = (uri.path || "/") <> if(uri.query, do: "?" <> uri.query, else: "")
+    headers = [{"user-agent", "signpost-check"} | headers]
+    verb = method |> Atom.to_string() |> String.upcase()
 
-    request =
-      {String.to_charlist(url), [{~c"user-agent", ~c"signpost-check"} | charlists(headers)]}
+    with {:ok, conn} <- Mint.HTTP.connect(scheme, uri.host, uri.port, connect_opts(scheme)),
+         {:ok, conn, ref} <- Mint.HTTP.request(conn, verb, path, headers, nil) do
+      result = receive_response(conn, ref, %{status: nil, headers: [], body: []})
+      result
+    end
+  end
 
-    http_opts = [
-      timeout: @timeout,
-      connect_timeout: @timeout,
-      autoredirect: false,
-      ssl: ssl_opts()
-    ]
+  defp connect_opts(:https),
+    do: [mode: :passive, timeout: @timeout, transport_opts: [cacerts: :public_key.cacerts_get()]]
 
-    case :httpc.request(method, request, http_opts, body_format: :binary) do
-      {:ok, {{_version, status, _reason}, response_headers, body}} ->
-        {:ok, %{status: status, headers: strings(response_headers), body: body}}
+  defp connect_opts(:http), do: [mode: :passive, timeout: @timeout]
 
-      {:error, reason} ->
+  defp receive_response(conn, ref, acc) do
+    case Mint.HTTP.recv(conn, 0, @timeout) do
+      {:ok, conn, responses} ->
+        case Enum.reduce(responses, {:cont, acc}, &collect(&1, &2, ref)) do
+          {:done, acc} ->
+            Mint.HTTP.close(conn)
+
+            {:ok,
+             %{status: acc.status, headers: acc.headers, body: IO.iodata_to_binary(acc.body)}}
+
+          {:cont, acc} ->
+            receive_response(conn, ref, acc)
+        end
+
+      {:error, conn, reason, _responses} ->
+        Mint.HTTP.close(conn)
         {:error, reason}
     end
   end
 
-  defp ssl_opts do
-    [
-      verify: :verify_peer,
-      cacerts: :public_key.cacerts_get(),
-      customize_hostname_check: [match_fun: :public_key.pkix_verify_hostname_match_fun(:https)]
-    ]
-  end
+  defp collect(_response, {:done, acc}, _ref), do: {:done, acc}
+  defp collect({:status, ref, status}, {:cont, acc}, ref), do: {:cont, %{acc | status: status}}
 
-  defp charlists(headers),
-    do: for({k, v} <- headers, do: {String.to_charlist(k), String.to_charlist(v)})
+  defp collect({:headers, ref, headers}, {:cont, acc}, ref),
+    do: {:cont, %{acc | headers: acc.headers ++ headers}}
 
-  defp strings(headers), do: for({k, v} <- headers, do: {List.to_string(k), List.to_string(v)})
+  defp collect({:data, ref, data}, {:cont, acc}, ref),
+    do: {:cont, %{acc | body: [acc.body | data]}}
+
+  defp collect({:done, ref}, {:cont, acc}, ref), do: {:done, acc}
+  defp collect(_other, state, _ref), do: state
 end

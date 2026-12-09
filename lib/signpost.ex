@@ -2,21 +2,14 @@ defmodule Signpost do
   @moduledoc """
   Shows AI agents the way through a site: each page as Markdown at the
   same URL, the links that say where that Markdown is, and `robots.txt`
-  and `llms.txt` from a policy you state once.
+  and `llms.txt` from one policy (`Signpost.Policy`).
 
-  Put the plug in your endpoint, before the router:
+  Put the plug in your endpoint, after `Plug.Head` and the session, and
+  before the router:
 
-      plug Signpost,
-        pages: ["/", "/about", "/pricing", "/docs/*"],
-        robots: [
-          disallow: ["/admin/"],
-          content_signal: [search: true, ai_input: true, ai_train: false],
-          ai_training: :deny,
-          sitemap: "https://example.com/sitemap.xml"
-        ],
-        llms_txt: {:priv, :my_app, "llms.txt"}
+      plug Signpost, policy: MyAppWeb.AgentPolicy
 
-  For each page, it then:
+  For each path the policy serves as Markdown (`markdown: true`), it then:
 
     * Serves the page as `text/markdown; charset=utf-8` at its Markdown
       address: `/about.md` for `/about`, `/index.md` for `/` and `/docs/`.
@@ -31,34 +24,32 @@ defmodule Signpost do
       and the same `<link>` inside its `<head>`. Your templates need no
       change. `conn.assigns.signpost_markdown_url` has the address too.
 
+  And it serves `/robots.txt` (`Signpost.Policy.robots/1`) and, when the
+  policy names one, `/llms.txt`.
+
   Only a page rendered whole is changed: a 200 response with an HTML
   body. Redirects, errors, files sent with `send_file/3` and chunked
   responses pass through.
 
   ## Options
 
-    * `:pages` - the pages, as `Signpost.Paths` patterns, or `:all` for
-      every path that looks like a page. Default: `:all`.
-    * `:except` - patterns to leave out of `:pages`.
+    * `:policy` - a module that uses `Signpost.Policy`, or a
+      `%Signpost.Policy{}`. Required.
     * `:url` - the site's address, as `"https://example.com"`, for
       absolute links. Default: the request's scheme, host and port.
-    * `:content`, `:skip`, `:images`, `:media` - what the Markdown reads
-      and leaves out. See `Signpost.Markdown`. Mark an element with
-      `data-signpost="skip"` to leave it out of the Markdown.
     * `:not_acceptable` - `:status` (the default) answers 406 when the
       client accepts neither type; `:html` answers with the HTML.
     * `:head_link` - whether to add the `<link>` to the HTML's `<head>`.
       Default: `true`.
-    * `:robots` - serve `/robots.txt` from a policy: options of
-      `Signpost.Robots.render/1`, or `{module, function, args}` that
-      returns them (read on each request). Default: nil, the plug leaves
-      `/robots.txt` alone.
-    * `:llms_txt` - serve `/llms.txt`: its text, `{:file, path}`,
-      `{:priv, app, path}` (read on each request), or nil (the default).
+    * `:robots` - whether to serve `/robots.txt` from the policy.
+      Default: `true`. Set it to `false` to serve your own.
 
-  The endpoint must render a page's HTML in the same process (as Phoenix
-  does). Put the plug after `Plug.Head` and the session, and before the
-  router. Behind a CDN that ignores `Vary: Accept`, do not cache pages by
+  ## Web servers and caches
+
+  Signpost sends one `Vary: Accept, Accept-Encoding` line. Bandit and
+  Cowboy then see `Accept-Encoding` already there when they compress, and
+  add no second line, which some HTTP clients would read in place of the
+  first. Behind a CDN that ignores `Vary: Accept`, do not cache pages by
   URL alone, or the CDN serves one answer to both kinds of client.
   """
 
@@ -69,48 +60,39 @@ defmodule Signpost do
   alias Signpost.Negotiation
   alias Signpost.Paths
 
-  @defaults [
-    pages: :all,
-    except: [],
-    url: nil,
-    content: ["main", "article", "body"],
-    skip: [],
-    images: :alt,
-    media: :drop,
-    not_acceptable: :status,
-    head_link: true,
-    robots: nil,
-    llms_txt: nil
-  ]
+  @defaults [policy: nil, url: nil, not_acceptable: :status, head_link: true, robots: true]
 
   @impl Plug
   def init(opts) do
     opts = Keyword.validate!(opts, @defaults)
 
-    robots =
-      case opts[:robots] do
-        robots when is_list(robots) -> Signpost.Robots.render(robots)
-        other -> other
-      end
+    unless opts[:policy],
+      do:
+        raise(
+          ArgumentError,
+          "Signpost needs a policy: plug Signpost, policy: MyAppWeb.AgentPolicy"
+        )
 
-    opts |> Map.new() |> Map.put(:robots, robots)
+    Map.new(opts)
   end
 
   @impl Plug
   def call(%Plug.Conn{method: method} = conn, opts) when method in ["GET", "HEAD"] do
+    policy = Signpost.Policy.fetch(opts.policy)
+    opts = Map.put(opts, :policy, policy)
     path = conn.request_path
 
     cond do
-      path == "/robots.txt" and opts.robots != nil ->
-        text(conn, robots(opts.robots))
+      path == "/robots.txt" and opts.robots ->
+        text(conn, Signpost.Policy.robots(policy))
 
-      path == "/llms.txt" and opts.llms_txt != nil ->
-        text(conn, llms_txt(opts.llms_txt))
+      path == "/llms.txt" and policy.llms_txt != nil ->
+        text(conn, llms_txt_text(policy.llms_txt))
 
-      page = markdown_page(path, opts) ->
+      page = markdown_page(path, policy) ->
         conn |> serve_page(page, opts) |> as_markdown(opts, vary?: false)
 
-      Paths.page?(path, opts.pages, opts.except) ->
+      Signpost.Policy.markdown?(policy, path) ->
         negotiate(conn, path, opts)
 
       true ->
@@ -126,9 +108,9 @@ defmodule Signpost do
     base_url(conn, Map.new(opts)) <> Paths.markdown_path(conn.request_path)
   end
 
-  defp markdown_page(path, opts) do
+  defp markdown_page(path, policy) do
     with page when is_binary(page) <- Paths.page_path(path),
-         true <- Paths.page?(page, opts.pages, opts.except) do
+         true <- Signpost.Policy.markdown?(policy, page) do
       page
     else
       _ -> nil
@@ -156,29 +138,23 @@ defmodule Signpost do
 
   defp as_markdown(conn, opts, vary?: vary?) do
     register_before_send(conn, fn conn ->
-      if whole_html?(conn) do
-        html = IO.iodata_to_binary(conn.resp_body)
-        page_url = base_url(conn, opts) <> conn.request_path
-
-        markdown =
-          Signpost.Markdown.from_html(html,
-            url: page_url,
-            content: opts.content,
-            skip: opts.skip,
-            images: opts.images,
-            media: opts.media
-          )
-
-        %{conn | resp_body: markdown}
-        |> put_resp_content_type("text/markdown")
-        |> put_resp_header("link", ~s(<#{canonical(html, page_url)}>; rel="canonical"))
-        |> delete_resp_header("etag")
-        |> delete_resp_header("last-modified")
-        |> then(&if(vary?, do: add_vary(&1), else: &1))
-      else
-        conn
-      end
+      if whole_html?(conn), do: to_markdown(conn, opts, vary?), else: conn
     end)
+  end
+
+  defp to_markdown(conn, opts, vary?) do
+    html = IO.iodata_to_binary(conn.resp_body)
+    page_url = base_url(conn, opts) <> conn.request_path
+
+    markdown =
+      Signpost.Markdown.from_html(html, Keyword.put(opts.policy.markdown, :url, page_url))
+
+    %{conn | resp_body: markdown}
+    |> put_resp_content_type("text/markdown")
+    |> put_resp_header("link", ~s(<#{canonical(html, page_url)}>; rel="canonical"))
+    |> delete_resp_header("etag")
+    |> delete_resp_header("last-modified")
+    |> then(&if(vary?, do: add_vary(&1), else: &1))
   end
 
   defp as_html(conn, path, opts) do
@@ -186,21 +162,23 @@ defmodule Signpost do
 
     conn
     |> assign(:signpost_markdown_url, url)
-    |> register_before_send(fn conn ->
-      cond do
-        whole_html?(conn) ->
-          conn
-          |> add_vary()
-          |> prepend_resp_headers([{"link", ~s(<#{url}>; rel="alternate"; type="text/markdown")}])
-          |> then(&if(opts.head_link, do: put_head_link(&1, url), else: &1))
+    |> register_before_send(&with_alternate(&1, url, opts))
+  end
 
-        conn.status == 304 ->
-          add_vary(conn)
+  defp with_alternate(conn, url, opts) do
+    cond do
+      whole_html?(conn) ->
+        conn
+        |> add_vary()
+        |> prepend_resp_headers([{"link", ~s(<#{url}>; rel="alternate"; type="text/markdown")}])
+        |> then(&if(opts.head_link, do: put_head_link(&1, url), else: &1))
 
-        true ->
-          conn
-      end
-    end)
+      conn.status == 304 ->
+        add_vary(conn)
+
+      true ->
+        conn
+    end
   end
 
   defp not_acceptable(conn) do
@@ -289,13 +267,12 @@ defmodule Signpost do
     |> halt()
   end
 
-  defp robots({module, function, args}), do: Signpost.Robots.render(apply(module, function, args))
-  defp robots(text) when is_binary(text), do: text
+  @doc false
+  # The text of an llms_txt source; for the plug and mix signpost.check.
+  def llms_txt_text({:file, path}), do: File.read!(path)
 
-  defp llms_txt({:file, path}), do: File.read!(path)
-
-  defp llms_txt({:priv, app, path}),
+  def llms_txt_text({:priv, app, path}),
     do: app |> :code.priv_dir() |> Path.join(path) |> File.read!()
 
-  defp llms_txt(text) when is_binary(text), do: text
+  def llms_txt_text(text) when is_binary(text), do: text
 end

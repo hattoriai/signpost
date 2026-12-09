@@ -1,10 +1,20 @@
-defmodule Signpost.TestSite do
+defmodule Signpost.TestPolicy do
   @moduledoc false
-  # A site as an endpoint serves it: Signpost in front, then the pages.
+  use Signpost.Policy
 
-  use Plug.Builder
+  defaults search: true, ai_input: true, ai_train: false
 
-  @llms_txt """
+  path "/", markdown: true
+  path "/about", markdown: true
+  path "/docs/*", markdown: true, ai_train: true, examples: ["/docs/start"]
+  path "/docs/private", markdown: false
+  path "/stories/*", ai_input: false, examples: ["/stories/one"]
+  disallow "/admin/*"
+
+  sitemap "http://www.example.com/sitemap.xml"
+  markdown skip: ["footer"]
+
+  llms_txt """
   # Test Site
 
   > A site for Signpost's tests.
@@ -13,23 +23,17 @@ defmodule Signpost.TestSite do
 
   - [Home](http://www.example.com/index.md): what the site is
   """
+end
 
-  plug(Plug.Head)
+defmodule Signpost.TestSite do
+  @moduledoc false
+  # A site as an endpoint serves it: Signpost in front, then the pages.
 
-  plug(Signpost,
-    pages: ["/", "/about", "/docs/*"],
-    except: ["/docs/private"],
-    skip: ["footer"],
-    robots: [
-      disallow: ["/admin/"],
-      content_signal: [search: true, ai_input: true, ai_train: false],
-      ai_training: :deny,
-      sitemap: "http://www.example.com/sitemap.xml"
-    ],
-    llms_txt: @llms_txt
-  )
+  use Plug.Builder
 
-  plug(:pages)
+  plug Plug.Head
+  plug Signpost, policy: Signpost.TestPolicy
+  plug :pages
 
   def pages(conn, _opts) do
     case conn.path_info do
@@ -43,21 +47,41 @@ defmodule Signpost.TestSite do
           ~s(<h1>About us</h1><p>We make <a href="/docs/start">docs</a>.</p>) <> filler()
         )
 
-      ["docs", "start"] ->
-        html(conn, "Start", "<h1>Start</h1><pre>mix run</pre>" <> filler())
+      ["docs" | rest] ->
+        docs(conn, rest)
 
-      ["docs", "private"] ->
-        html(conn, "Private", "<h1>Private</h1>")
-
-      ["docs", "moved"] ->
-        conn |> put_resp_header("location", "/docs/start") |> send_resp(302, "")
+      ["stories", "one"] ->
+        html(conn, "One", "<h1>A story</h1>" <> filler())
 
       ["contact"] ->
         html(conn, "Contact", "<h1>Contact</h1>")
 
+      ["sitemap.xml"] ->
+        sitemap(conn)
+
       _other ->
         send_resp(conn, 404, "Not found")
     end
+  end
+
+  defp docs(conn, ["start"]),
+    do: html(conn, "Start", "<h1>Start</h1><pre>mix run</pre>" <> filler())
+
+  defp docs(conn, ["guide"]), do: html(conn, "Guide", "<h1>Guide</h1>" <> filler())
+  defp docs(conn, ["private"]), do: html(conn, "Private", "<h1>Private</h1>")
+
+  defp docs(conn, ["moved"]),
+    do: conn |> put_resp_header("location", "/docs/start") |> send_resp(302, "")
+
+  defp docs(conn, _other), do: send_resp(conn, 404, "Not found")
+
+  defp sitemap(conn) do
+    urls = ~w(/ /about /docs/start /docs/guide /stories/one)
+    locs = Enum.map_join(urls, "", &"<url><loc>http://www.example.com#{&1}</loc></url>")
+
+    conn
+    |> put_resp_content_type("application/xml")
+    |> send_resp(200, ~s(<?xml version="1.0"?><urlset>#{locs}</urlset>))
   end
 
   defp html(conn, title, main) do

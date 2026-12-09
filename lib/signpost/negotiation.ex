@@ -58,8 +58,10 @@ defmodule Signpost.Negotiation do
 
   defp q(params) do
     Enum.find_value(params, 1.0, fn param ->
-      case String.split(param, "=", parts: 2) do
-        [key, value] -> if String.downcase(String.trim(key)) == "q", do: parse_q(value)
+      with [key, value] <- String.split(param, "=", parts: 2),
+           "q" <- key |> String.trim() |> String.downcase() do
+        parse_q(value)
+      else
         _other -> nil
       end
     end)

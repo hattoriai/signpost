@@ -13,7 +13,7 @@ defmodule Signpost.MixProject do
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       dialyzer: [
-        plt_add_apps: [:mix, :ex_unit, :inets, :ssl, :public_key],
+        plt_add_apps: [:mix, :ex_unit, :ssl, :public_key],
         plt_core_path: "priv/plts",
         plt_file: {:no_warn, "priv/plts/project.plt"}
       ],
@@ -27,8 +27,8 @@ defmodule Signpost.MixProject do
   end
 
   def application do
-    # :inets and :ssl for Signpost.Check.HTTP, which mix signpost.check uses.
-    [extra_applications: [:logger, :inets, :ssl, :public_key]]
+    # :ssl for Signpost.Check.HTTP, which mix signpost.check uses.
+    [extra_applications: [:logger, :ssl, :public_key]]
   end
 
   defp elixirc_paths(:test), do: ["lib", "test/support"]
@@ -41,11 +41,15 @@ defmodule Signpost.MixProject do
       # HTML into Markdown: Floki parses the page and removes what a
       # selector names (Signpost.Markdown).
       {:floki, "~> 0.37"},
+      # HTTP for the live checks (Signpost.Check.HTTP). Mint keeps every
+      # header line, where :httpc keeps one of two lines of a name.
+      {:mint, "~> 1.6"},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev], runtime: false},
       {:ex_doc, "~> 0.34", only: :dev, runtime: false},
-      # A web server for the tests of Signpost.Check.HTTP.
-      {:bandit, "~> 1.5", only: :test}
+      # Both web servers Phoenix runs on, for the tests over HTTP.
+      {:bandit, "~> 1.5", only: :test},
+      {:plug_cowboy, "~> 2.7", only: :test}
     ]
   end
 
@@ -71,11 +75,13 @@ defmodule Signpost.MixProject do
       source_url: @source_url,
       extras: ["README.md", "CHANGELOG.md"],
       groups_for_modules: [
+        Policy: [Signpost.Policy, Signpost.Bots],
         Plug: [Signpost, Signpost.Negotiation, Signpost.Paths],
         Markdown: [Signpost.Markdown],
-        "robots.txt": [Signpost.Robots, Signpost.Robots.Parser, Signpost.Bots],
+        "robots.txt": [Signpost.Robots, Signpost.Robots.Parser],
         "llms.txt": [Signpost.LlmsTxt],
-        Checks: [Signpost.Check, Signpost.Check.Result, Signpost.Check.HTTP, Signpost.Test]
+        Checks: [Signpost.Check, Signpost.Check.Result, Signpost.Check.HTTP, Signpost.Test],
+        Prompts: [Signpost.Prompts]
       ]
     ]
   end

@@ -1,0 +1,191 @@
+# Signpost
+
+![Signpost — Agent visibility for Phoenix](https://raw.githubusercontent.com/hattoriai/signpost/main/media/banner.png)
+
+<p>
+  <a href="https://hex.pm/packages/signpost">
+    <img alt="Hex Version" src="https://img.shields.io/hexpm/v/signpost.svg">
+  </a>
+  <a href="https://hexdocs.pm/signpost">
+    <img src="https://img.shields.io/badge/docs-hexdocs-blue" alt="HexDocs">
+  </a>
+  <a href="https://github.com/hattoriai/signpost/actions">
+    <img alt="CI Status" src="https://github.com/hattoriai/signpost/actions/workflows/ci.yml/badge.svg">
+  </a>
+</p>
+
+**Show AI agents the way through your Phoenix app: what they may read,
+in a form they read well, and a test that proves it.**
+
+People now ask Claude, ChatGPT and Perplexity about your product before
+they visit it. Coding agents read your docs to use your library. Each of
+them fetches your pages, and each does better with Markdown than with a
+page of HTML, scripts and navigation. Some of them also train models on
+what they read, which you may want, or not, part by part.
+
+Signpost does it from one policy that you write as a Phoenix router
+writes routes:
+
+```elixir
+defmodule MyAppWeb.AgentPolicy do
+  use Signpost.Policy
+
+  defaults search: true, ai_input: true, ai_train: false
+
+  path "/", markdown: true
+  path "/pricing", markdown: true
+  path "/docs/*", markdown: true, ai_train: true, examples: ["/docs/install"]
+  path "/posts/*", ai_input: false, examples: ["/posts/hello"]
+  disallow "/admin/*"
+
+  sitemap "https://example.com/sitemap.xml"
+  llms_txt {:priv, :my_app, "llms.txt"}
+end
+```
+
+```elixir
+# lib/my_app_web/endpoint.ex, before the router
+plug Signpost, policy: MyAppWeb.AgentPolicy
+```
+
+From that, for each page the policy serves as Markdown:
+
+* **Markdown at the same address.** `/pricing.md`, or `/pricing` with
+  `Accept: text/markdown`, gives the page as Markdown, made from the HTML
+  the page renders. Your templates do not change.
+* **Links that say where it is.** `<link rel="alternate"
+  type="text/markdown">` in the `<head>`, and the same as a `Link` header,
+  so an agent finds it without a guess.
+* **Content negotiation done right.** By q-value, with `Vary: Accept`
+  and a 406 when neither type is acceptable. The User-Agent plays no part.
+
+And for the site:
+
+* **`robots.txt` from the policy.** Search engines, AI search bots and
+  AI training bots each get the rules the policy gives them, path by path,
+  with Cloudflare's `Content-Signal` and the IETF training token.
+* **`llms.txt`**, the short guide an agent reads first.
+
+### Check it, three ways
+
+Signpost checks every rule of the [agent visibility
+checker](https://agent-visibility-check.netlify.app/) by Evil Martians,
+and holds each page to the policy for its path. On that page you can
+check any live site by hand, and copy a prompt to fix it.
+
+1. **The policy alone, with nothing running**, in CI before a deploy:
+
+   ```sh
+   mix signpost.check --policy MyAppWeb.AgentPolicy --static
+   ```
+
+   A policy that does not decide AI training does not compile. A rule
+   that two patterns give, an example outside its pattern, an `llms.txt`
+   that links to a page the policy closes: each is reported.
+
+2. **Every page, rendered through your endpoint**, in your tests:
+
+   ```elixir
+   test "agents can read the site as the policy says" do
+     Signpost.Test.assert_policy(MyAppWeb.Endpoint, MyAppWeb.AgentPolicy)
+   end
+   ```
+
+   It checks each exact path, the `examples:` of each `*` pattern, and
+   pages the sitemap lists under it. No server, no network.
+
+3. **The live site**, after a deploy:
+
+   ```sh
+   mix signpost.check --policy MyAppWeb.AgentPolicy https://example.com
+   mix signpost.check --policy MyAppWeb.AgentPolicy https://example.com /pricing "/docs/*"
+   ```
+
+   This catches what only production has: a CDN that drops `Vary`, a
+   static `robots.txt` served before the plug, a proxy that changes the
+   body.
+
+### Prompts for your coding agent
+
+Some of the work is not code: your policy is your decision, and
+`llms.txt` needs words only someone who knows the site can write.
+Signpost ships the prompts, filled in with your app, ready to paste into
+Claude Code, Codex, Cursor or any other agent:
+
+```sh
+mix signpost.prompt setup --copy      # add Signpost to this app, end to end
+mix signpost.prompt policy --copy     # the questions to ask the site's owner
+mix signpost.prompt llms_txt --copy   # write /llms.txt
+mix signpost.check https://example.com --prompt --copy   # fix what failed
+```
+
+### When something smaller fits
+
+A site with one page and no policy to state can serve a static
+`robots.txt` and `llms.txt` from `priv/static`, and stop there. Signpost
+is for sites where different parts have different rules, and where you
+want a test to say so.
+
+## Install
+
+You need Elixir 1.17+ and Plug 1.15+. Signpost works in any Plug app; it
+does not need Phoenix.
+
+```elixir
+{:signpost, "~> 0.1"}
+```
+
+Then, in `.formatter.exs`, so the policy is formatted without
+parentheses:
+
+```elixir
+import_deps: [:signpost]
+```
+
+Or let your coding agent do all of it: `mix signpost.prompt setup --copy`.
+
+## The policy
+
+Every path has four settings:
+
+| Setting | It says | Read by |
+| --- | --- | --- |
+| `search` | Search engines may index it. | `User-agent: *` |
+| `ai_input` | AI search and answer tools may read it to answer people. | OAI-SearchBot, Claude-SearchBot, PerplexityBot, ChatGPT-User, Claude-User, Perplexity-User and others (`Signpost.Bots.search/0`, `user/0`) |
+| `ai_train` | Models may be trained on it. | GPTBot, ClaudeBot, Google-Extended, Applebot-Extended, CCBot, Bytespider and others (`Signpost.Bots.training/0`), and the `__usage_ai-training` token |
+| `markdown` | Serve it as Markdown too. | Agents that ask for it |
+
+`defaults` must set `search`, `ai_input` and `ai_train`. Signpost does
+not choose them for you; the policy will not compile without them.
+`markdown` is `false` unless you say otherwise, so you choose the pages.
+
+A pattern is a path (`"/pricing"`) or a prefix with `*` (`"/docs/*"`).
+Every rule that matches a path applies, from the shortest pattern to the
+longest, and a longer pattern changes only what it names. In the policy
+above, `/docs/install` is served as Markdown and open to training, and
+everything else keeps the defaults.
+
+`disallow "/admin/*"` closes a path to every crawler. `markdown skip:
+[".cookie-banner"]` leaves parts of every page out of the Markdown, and
+`data-signpost="skip"` on an element leaves out that element.
+
+### What robots.txt can and cannot do
+
+`robots.txt` and `Content-Signal` are requests. OpenAI, Anthropic,
+Google and Perplexity say their crawlers honour them; not every crawler
+does. Tools that fetch a page because a person asked for it
+(ChatGPT-User, Claude-User) may not read `robots.txt` at all. Blocking
+`Google-Extended` stops Gemini training, but not AI Overviews in Google
+Search, which follow Googlebot.
+
+## Web servers and caches
+
+Signpost sends one `Vary: Accept, Accept-Encoding` line, so that Bandit
+and Cowboy, which add `Vary: accept-encoding` when they compress, have
+nothing to add. Its tests run on both. Behind a CDN that ignores `Vary`,
+do not cache these pages by URL alone, or the CDN serves the Markdown to
+browsers.
+
+## License
+
+MIT. See [LICENSE](https://github.com/hattoriai/signpost/blob/main/LICENSE).

@@ -13,7 +13,7 @@ defmodule Mix.Tasks.Signpost.Gen.LlmsTxt do
   Then finish it by hand, or ask your coding agent to, with the prompt
   that ships with Signpost:
 
-      $ cat deps/signpost/priv/prompts/llms_txt.md
+      $ mix signpost.prompt llms_txt --copy
 
   ## Options
 
@@ -29,16 +29,7 @@ defmodule Mix.Tasks.Signpost.Gen.LlmsTxt do
   def run(argv) do
     {opts, args} = OptionParser.parse!(argv, strict: [output: :string])
 
-    {base, paths} =
-      case args do
-        [base | paths] when paths != [] ->
-          {String.trim_trailing(base, "/"), paths}
-
-        _other ->
-          Mix.raise(
-            "Name the site and its pages: mix signpost.gen.llms_txt https://example.com / /about"
-          )
-      end
+    {base, paths} = site(args)
 
     pages = Enum.map(paths, &page(base, &1))
     name = site_name(pages) || URI.parse(base).host
@@ -71,9 +62,17 @@ defmodule Mix.Tasks.Signpost.Gen.LlmsTxt do
       - write the summary: what the site is, for someone who has never heard of it
       - keep the pages an agent should read first, and group them under H2 sections
       - move pages that are useful but not essential under "## Optional"
-    Signpost's prompt for a coding agent: #{prompt_path()}
+    To finish it with your coding agent: mix signpost.prompt llms_txt --copy
     """)
   end
+
+  defp site([base | paths]) when paths != [], do: {String.trim_trailing(base, "/"), paths}
+
+  defp site(_args),
+    do:
+      Mix.raise(
+        "Name the site and its pages: mix signpost.gen.llms_txt https://example.com / /about"
+      )
 
   defp page(base, path) do
     url = base <> path
@@ -118,6 +117,4 @@ defmodule Mix.Tasks.Signpost.Gen.LlmsTxt do
 
   defp blank(nil), do: nil
   defp blank(text), do: if(String.trim(text) == "", do: nil, else: String.trim(text))
-
-  defp prompt_path, do: Path.join(:code.priv_dir(:signpost), "prompts/llms_txt.md")
 end

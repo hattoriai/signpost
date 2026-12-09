@@ -32,6 +32,17 @@ defmodule Signpost.Check do
   `run/2` takes a fetch function, so the same rules run over HTTP
   (`Signpost.Check.HTTP`, `mix signpost.check`) and in your tests,
   through your endpoint (`Signpost.Test`).
+
+  ## With a policy
+
+  Given `policy:` (`Signpost.Policy`), the checks hold the page to the
+  policy's rules for its path, not to one rule for every site:
+
+    * `:robots` passes when each checked bot may read the page exactly
+      when the policy says it may. GPTBot blocked on a path with
+      `ai_train: false` passes.
+    * The rules about the page itself (2 to 8) are skipped on a page the
+      policy does not serve as Markdown: it is not one you show agents.
   """
 
   alias Signpost.Check.Result
@@ -74,54 +85,43 @@ defmodule Signpost.Check do
   @spec run(String.t(), keyword()) :: [Result.t()]
   def run(url, opts) do
     fetch = Keyword.fetch!(opts, :fetch)
+    policy = opts |> Keyword.get(:policy) |> then(&(&1 && Signpost.Policy.fetch(&1)))
     rules = opts |> Keyword.get(:only, @rules) |> Kernel.--(Keyword.get(opts, :skip, []))
     uri = URI.parse(url)
     page = fetch.(:get, url, [{"accept", "text/html"}])
     robots = fetch.(:get, origin(uri) <> "/robots.txt", [])
-    ctx = %{fetch: fetch, url: url, uri: uri, page: page, robots: robots}
+    ctx = %{fetch: fetch, url: url, uri: uri, page: page, robots: robots, policy: policy}
 
-    for rule <- @rules, rule in rules, do: check(rule, ctx)
+    for rule <- @rules, rule in rules do
+      if (markdown_rule?(rule) and policy) &&
+           not Signpost.Policy.markdown?(policy, uri.path || "/"),
+         do: skip(rule, "the policy does not serve #{uri.path} as Markdown"),
+         else: check(rule, ctx)
+    end
   end
 
-  @doc "Whether every result passed (warnings pass)."
+  # The rules about a page shown to agents. robots.txt, Content-Signal and
+  # llms.txt are about the site, and hold on every page.
+  defp markdown_rule?(rule), do: rule not in [:robots, :content_signal, :llms_txt]
+
+  @doc "Whether every result passed (warnings and skipped rules pass)."
   @spec passed?([Result.t()]) :: boolean()
   def passed?(results), do: Enum.all?(results, &(&1.status != :fail))
 
   # 1
-  defp check(:robots, %{robots: robots, uri: uri}) do
+  defp check(:robots, %{robots: robots, uri: uri, policy: policy}) do
     path = (uri.path || "/") <> if(uri.query, do: "?" <> uri.query, else: "")
 
     case robots do
       {:ok, %{status: 200, body: body}} ->
         parsed = Parser.parse(body)
-        blocked = Enum.reject(Signpost.Bots.checked(), &Parser.allowed?(parsed, &1, path))
-
-        if blocked == [],
-          do: pass(:robots, "robots.txt lets every checked bot read #{path}"),
-          else:
-            fail(
-              :robots,
-              "robots.txt blocks #{path} for #{Enum.join(blocked, ", ")}",
-              "If this is not on purpose, remove the Disallow rules or add an Allow for this path. " <>
-                "If it is (for example, no AI training), keep it: this check then fails by design."
-            )
+        if policy, do: robots_by_policy(parsed, policy, path), else: robots_open(parsed, path)
 
       {:ok, %{status: status}} when status in [404, 410] ->
-        pass(:robots, "there is no robots.txt, so nothing is blocked")
-
-      {:ok, %{status: status}} when status == 429 or status >= 500 ->
-        fail(
-          :robots,
-          "robots.txt answers #{status}, which crawlers read as a block",
-          "Serve robots.txt with 200."
-        )
+        missing_robots(policy, uri.path || "/")
 
       {:ok, %{status: status}} ->
-        warn(
-          :robots,
-          "robots.txt answers #{status}; crawlers treat it as missing",
-          "Serve robots.txt with 200."
-        )
+        robots_status(status)
 
       {:error, reason} ->
         fail(:robots, "robots.txt could not be fetched: #{inspect(reason)}", "Serve robots.txt.")
@@ -191,23 +191,7 @@ defmodule Signpost.Check do
 
     case ctx.fetch.(:get, url, []) do
       {:ok, %{status: 200} = response} ->
-        type = header(response, "content-type") || ""
-
-        if markdown_type?(type) do
-          canonical? =
-            response
-            |> header_values("link")
-            |> Enum.any?(&String.contains?(&1, ~s(rel="canonical")))
-
-          note = if canonical?, do: " with a canonical Link", else: ", without a canonical Link"
-          pass(:markdown_url, "#{url} answers text/markdown; charset=utf-8#{note}")
-        else
-          fail(
-            :markdown_url,
-            "#{url} answers #{type}",
-            "Serve it as text/markdown; charset=utf-8."
-          )
-        end
+        markdown_response(url, response)
 
       {:ok, %{status: status}} ->
         fail(:markdown_url, "#{url} answers #{status}", "Serve the page as Markdown at #{url}.")
@@ -339,12 +323,95 @@ defmodule Signpost.Check do
         fail(
           :llms_txt,
           "/llms.txt answers #{status}",
-          "Write one: mix signpost.gen.llms_txt drafts it, and priv/prompts/llms_txt.md tells an agent how to finish it."
+          "Write one: mix signpost.gen.llms_txt drafts it, and mix signpost.prompt llms_txt --copy gives your coding agent the rest."
         )
 
       {:error, reason} ->
         fail(:llms_txt, "/llms.txt could not be fetched: #{inspect(reason)}", "Serve it.")
     end
+  end
+
+  defp markdown_response(url, response) do
+    type = header(response, "content-type") || ""
+
+    canonical? =
+      response |> header_values("link") |> Enum.any?(&String.contains?(&1, ~s(rel="canonical")))
+
+    note = if canonical?, do: " with a canonical Link", else: ", without a canonical Link"
+
+    if markdown_type?(type),
+      do: pass(:markdown_url, "#{url} answers text/markdown; charset=utf-8#{note}"),
+      else:
+        fail(:markdown_url, "#{url} answers #{type}", "Serve it as text/markdown; charset=utf-8.")
+  end
+
+  defp robots_status(status) when status == 429 or status >= 500,
+    do:
+      fail(
+        :robots,
+        "robots.txt answers #{status}, which crawlers read as a block",
+        "Serve robots.txt with 200."
+      )
+
+  defp robots_status(status),
+    do:
+      warn(
+        :robots,
+        "robots.txt answers #{status}; crawlers treat it as missing",
+        "Serve robots.txt with 200."
+      )
+
+  defp missing_robots(nil, _path),
+    do: pass(:robots, "there is no robots.txt, so nothing is blocked")
+
+  defp missing_robots(policy, path) do
+    blocked? =
+      Enum.any?(
+        Signpost.Bots.checked(),
+        &(not Signpost.Policy.allowed?(policy, Signpost.Policy.class(&1), path))
+      )
+
+    if blocked?,
+      do:
+        fail(
+          :robots,
+          "there is no robots.txt, but the policy blocks bots on #{path}",
+          "Serve robots.txt from the policy."
+        ),
+      else: pass(:robots, "there is no robots.txt, and the policy blocks nothing on #{path}")
+  end
+
+  defp robots_open(parsed, path) do
+    blocked = Enum.reject(Signpost.Bots.checked(), &Parser.allowed?(parsed, &1, path))
+
+    if blocked == [],
+      do: pass(:robots, "robots.txt lets every checked bot read #{path}"),
+      else:
+        fail(
+          :robots,
+          "robots.txt blocks #{path} for #{Enum.join(blocked, ", ")}",
+          "If this is not on purpose, remove the Disallow rules or add an Allow for this path. " <>
+            "If it is (for example, no AI training), state it in a Signpost.Policy and check with policy:."
+        )
+  end
+
+  defp robots_by_policy(parsed, policy, path) do
+    page = path |> String.split("?") |> hd()
+
+    wrong =
+      for bot <- Signpost.Bots.checked(),
+          expected = Signpost.Policy.allowed?(policy, Signpost.Policy.class(bot), page),
+          Parser.allowed?(parsed, bot, path) != expected,
+          do: "#{bot} #{if expected, do: "is blocked", else: "is allowed"}"
+
+    if wrong == [],
+      do: pass(:robots, "robots.txt does what the policy says for #{path}"),
+      else:
+        fail(
+          :robots,
+          "on #{path}, against the policy: #{Enum.join(wrong, ", ")}",
+          "Serve robots.txt from the policy (plug Signpost does), or bring it in line by hand."
+        )
   end
 
   defp describe_signal_problems(problems) do
@@ -439,6 +506,7 @@ defmodule Signpost.Check do
   end
 
   defp pass(rule, detail), do: %Result{rule: rule, status: :pass, detail: detail}
+  defp skip(rule, detail), do: %Result{rule: rule, status: :skip, detail: detail}
   defp warn(rule, detail, fix), do: %Result{rule: rule, status: :warn, detail: detail, fix: fix}
   defp fail(rule, detail, fix), do: %Result{rule: rule, status: :fail, detail: detail, fix: fix}
 end

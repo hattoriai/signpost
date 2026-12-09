@@ -40,7 +40,7 @@ defmodule SignpostTest do
       assert get_resp_header(conn, "content-type") == [@markdown]
     end
 
-    test "passes through what is not a page whole: not pages, exceptions, redirects, 404" do
+    test "passes through what is not a page whole: not Markdown pages, redirects, 404" do
       assert get("/contact.md").status == 404
       assert get("/docs/private.md").status == 404
       assert get("/docs/moved.md").status == 302
@@ -88,7 +88,7 @@ defmodule SignpostTest do
     end
 
     test "with not_acceptable: :html, answers with the HTML instead" do
-      opts = Signpost.init(pages: ["/"], not_acceptable: :html)
+      opts = Signpost.init(policy: Signpost.TestPolicy, not_acceptable: :html)
 
       conn =
         conn(:get, "/")
@@ -110,17 +110,17 @@ defmodule SignpostTest do
     end
   end
 
-  test "serves robots.txt and llms.txt" do
+  test "serves robots.txt from the policy, and llms.txt" do
     robots = get("/robots.txt")
     assert ["text/plain" <> _] = get_resp_header(robots, "content-type")
-    assert robots.resp_body =~ "Content-Signal: search=yes, ai-input=yes, ai-train=no"
+    assert robots.resp_body == Signpost.Policy.robots(Signpost.TestPolicy.__signpost__())
 
     llms = get("/llms.txt")
     assert llms.resp_body =~ "# Test Site"
   end
 
   test "the :url option makes the addresses" do
-    opts = Signpost.init(pages: ["/"], url: "https://example.org/")
+    opts = Signpost.init(policy: Signpost.TestPolicy, url: "https://example.org/")
 
     conn =
       conn(:get, "/")

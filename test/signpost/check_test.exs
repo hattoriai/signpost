@@ -2,6 +2,7 @@ defmodule Signpost.CheckTest do
   use ExUnit.Case, async: true
 
   alias Signpost.Check
+  alias Signpost.TestPolicy
   alias Signpost.TestSite
 
   defmodule Bare do
@@ -24,7 +25,7 @@ defmodule Signpost.CheckTest do
 
   defp by_rule(results), do: Map.new(results, &{&1.rule, &1})
 
-  test "a site behind Signpost passes every rule but the robots policy it chose" do
+  test "without the policy, the robots rule fails where the site blocks training on purpose" do
     results = TestSite |> Signpost.Test.check("/about") |> by_rule()
 
     for rule <- Check.rules() -- [:robots] do
@@ -36,6 +37,43 @@ defmodule Signpost.CheckTest do
     assert results[:robots].detail =~ "GPTBot"
     assert results[:robots].detail =~ "ClaudeBot"
     refute results[:robots].detail =~ "Claude-SearchBot"
+  end
+
+  test "with the policy, every rule passes: robots.txt does what the policy says" do
+    results = TestSite |> Signpost.Test.check("/about", policy: TestPolicy) |> by_rule()
+
+    for rule <- Check.rules(),
+        do: assert(results[rule].status == :pass, "#{rule}: #{results[rule].detail}")
+  end
+
+  test "with the policy, a page not served as Markdown skips the Markdown rules" do
+    results = TestSite |> Signpost.Test.check("/stories/one", policy: TestPolicy) |> by_rule()
+
+    assert results[:robots].status == :pass
+    assert results[:link_tag].status == :skip
+    assert results[:markdown_url].status == :skip
+  end
+
+  test "with the policy, robots.txt that blocks what the policy allows fails" do
+    fetch = fn
+      :get, "http://x.test/robots.txt", _ ->
+        {:ok, %{status: 200, headers: [], body: "User-agent: *\nDisallow: /\n"}}
+
+      _method, _url, _headers ->
+        {:ok, %{status: 200, headers: [], body: "<html></html>"}}
+    end
+
+    assert [%{status: :fail, detail: detail}] =
+             Check.run("http://x.test/about", fetch: fetch, only: [:robots], policy: TestPolicy)
+
+    assert detail =~ "OAI-SearchBot is blocked"
+  end
+
+  test "assert_policy/3 checks every page the policy names, examples and sitemap" do
+    results = Signpost.Test.assert_policy(TestSite, TestPolicy)
+
+    assert Map.keys(results) |> Enum.sort() ==
+             ~w(/ /about /docs/guide /docs/private /docs/start /stories/one)
   end
 
   test "assert_agent_readable/3 passes with the policy's rule skipped" do
