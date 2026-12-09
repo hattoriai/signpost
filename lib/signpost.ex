@@ -33,8 +33,9 @@ defmodule Signpost do
 
   ## Options
 
-    * `:policy` - a module that uses `Signpost.Policy`, or a
-      `%Signpost.Policy{}`. Required.
+    * `:policy` - a module that uses `Signpost.Policy`, a
+      `%Signpost.Policy{}`, or `{module, function}` for a policy that
+      depends on the request. Required. See "A policy for each host".
     * `:url` - the site's address, as `"https://example.com"`, for
       absolute links. Default: the request's scheme, host and port.
     * `:not_acceptable` - `:status` (the default) answers 406 when the
@@ -46,6 +47,21 @@ defmodule Signpost do
     * `:cache_control` - the `Cache-Control` of `/robots.txt` and
       `/llms.txt`. Default: `"public, max-age=3600"`. A string replaces
       it; `false` sends none, for an app whose own plug sets it.
+
+  ## A policy for each host
+
+  An app that serves more than one site, such as a subdomain for each
+  user, may need a policy for each: other pages, other rules, another
+  `robots.txt`. Give a function, called with the `conn`:
+
+      plug Signpost, policy: {MyAppWeb.AgentPolicy, :for_conn}
+
+      def for_conn(%Plug.Conn{host: "example.com"}), do: MyAppWeb.AgentPolicy.Main
+      def for_conn(_conn), do: MyAppWeb.AgentPolicy.UserSite
+
+  It returns a policy module, a `%Signpost.Policy{}`, or `nil`, for a
+  host where Signpost does nothing. Check each with
+  `Signpost.Test.assert_policy(Endpoint, Policy, host: "...")`.
 
   ## Web servers and caches
 
@@ -103,8 +119,24 @@ defmodule Signpost do
 
   @impl Plug
   def call(%Plug.Conn{method: method} = conn, opts) when method in ["GET", "HEAD"] do
-    policy = Signpost.Policy.fetch(opts.policy)
-    opts = Map.put(opts, :policy, policy)
+    case policy_for(opts.policy, conn) do
+      nil -> conn
+      policy -> serve(conn, Map.put(opts, :policy, policy))
+    end
+  end
+
+  def call(conn, _opts), do: conn
+
+  defp policy_for({module, function}, conn) do
+    case apply(module, function, [conn]) do
+      nil -> nil
+      policy -> Signpost.Policy.fetch(policy)
+    end
+  end
+
+  defp policy_for(policy, _conn), do: Signpost.Policy.fetch(policy)
+
+  defp serve(conn, %{policy: policy} = opts) do
     path = conn.request_path
 
     cond do
@@ -115,7 +147,7 @@ defmodule Signpost do
         text(conn, llms_txt_text(policy.llms_txt), opts)
 
       page = markdown_page(path, policy) ->
-        conn |> serve_page(page, opts) |> as_markdown(opts, vary?: false)
+        serve_markdown(conn, page, opts, false)
 
       Signpost.Policy.markdown?(policy, path) ->
         negotiate(conn, path, opts)
@@ -124,8 +156,6 @@ defmodule Signpost do
         conn
     end
   end
-
-  def call(conn, _opts), do: conn
 
   @doc "The Markdown address of the page `conn` asks for, as an absolute URL."
   @spec markdown_url(Plug.Conn.t(), map() | keyword()) :: String.t()
@@ -144,10 +174,48 @@ defmodule Signpost do
 
   defp negotiate(conn, path, opts) do
     case conn |> get_req_header("accept") |> Enum.join(",") |> Negotiation.negotiate() do
-      :markdown -> conn |> serve_page(path, opts) |> as_markdown(opts, vary?: true)
+      :markdown -> serve_markdown(conn, path, opts, true)
       :html -> as_html(conn, path, opts)
       nil when opts.not_acceptable == :html -> as_html(conn, path, opts)
       nil -> not_acceptable(conn)
+    end
+  end
+
+  defp serve_markdown(conn, page, opts, vary?) do
+    case Signpost.Policy.markdown_source(opts.policy, page) do
+      :html -> conn |> serve_page(page, opts) |> as_markdown(opts, vary?: vary?)
+      {module, function} -> from_function(conn, page, {module, function}, opts, vary?)
+    end
+  end
+
+  # The page's Markdown, from the app's function. :not_found answers 404 at
+  # the Markdown address, and leaves the page's own address to the app.
+  defp from_function(conn, page, {module, function}, opts, vary?) do
+    page_conn = %{
+      conn
+      | request_path: page,
+        path_info: String.split(page, "/", trim: true),
+        path_params: Signpost.Policy.params(opts.policy, page)
+    }
+
+    case apply(module, function, [page_conn]) do
+      {:ok, markdown} when is_binary(markdown) ->
+        conn
+        |> put_resp_content_type("text/markdown")
+        |> put_resp_header("link", ~s(<#{base_url(conn, opts) <> page}>; rel="canonical"))
+        |> then(&if(vary?, do: add_vary(&1), else: &1))
+        |> send_resp(200, markdown)
+        |> halt()
+
+      :not_found when vary? ->
+        add_vary(conn)
+
+      :not_found ->
+        conn |> send_resp(404, "Not found") |> halt()
+
+      other ->
+        raise ArgumentError,
+              "#{inspect(module)}.#{function}/1 returns {:ok, markdown} or :not_found, not #{inspect(other)}"
     end
   end
 

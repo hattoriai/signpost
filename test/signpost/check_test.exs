@@ -2,6 +2,14 @@ defmodule Signpost.CheckTest do
   use ExUnit.Case, async: true
 
   alias Signpost.Check
+
+  defmodule HostSite do
+    @moduledoc false
+    use Plug.Builder
+    plug Signpost, policy: {Signpost.TestHosts, :for_conn}
+    plug Signpost.TestSite
+  end
+
   alias Signpost.TestPolicy
   alias Signpost.TestSite
 
@@ -69,11 +77,32 @@ defmodule Signpost.CheckTest do
     assert detail =~ "OAI-SearchBot is blocked"
   end
 
+  test "with the policy, an empty HTML shell only warns where a function gives the Markdown" do
+    results = TestSite |> Signpost.Test.check("/app/one", policy: TestPolicy) |> by_rule()
+
+    assert results[:server_html].status == :warn
+    assert results[:server_html].detail =~ "Signpost.TestSite.AppMarkdown.render/1"
+    assert results[:markdown_url].status == :pass
+    assert results[:negotiation].status == :pass
+    assert Check.passed?(Map.values(results))
+
+    # Without the policy, the shell fails, as on the live checker.
+    assert (TestSite |> Signpost.Test.check("/app/one") |> by_rule())[:server_html].status ==
+             :fail
+  end
+
+  test "assert_policy/3 holds each host to its own policy" do
+    Signpost.Test.assert_policy(HostSite, Signpost.TestHosts.UserSite,
+      host: "ana.example.com",
+      skip: [:llms_txt]
+    )
+  end
+
   test "assert_policy/3 checks every page the policy names, examples and sitemap" do
     results = Signpost.Test.assert_policy(TestSite, TestPolicy)
 
     assert Map.keys(results) |> Enum.sort() ==
-             ~w(/ /about /docs/guide /docs/private /docs/start /stories/one)
+             ~w(/ /about /app/one /docs/guide /docs/private /docs/start /stories/one)
   end
 
   test "assert_agent_readable/3 passes with the policy's rule skipped" do

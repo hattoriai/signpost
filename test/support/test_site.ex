@@ -9,6 +9,7 @@ defmodule Signpost.TestPolicy do
   path "/docs/*", markdown: true, ai_train: true, examples: ["/docs/start"]
   path "/docs/private", markdown: false
   path "/stories/*", ai_input: false, examples: ["/stories/one"]
+  path "/app/:id", markdown: {Signpost.TestSite.AppMarkdown, :render}, examples: ["/app/one"]
   disallow "/admin/*"
 
   sitemap "http://www.example.com/sitemap.xml"
@@ -25,6 +26,46 @@ defmodule Signpost.TestPolicy do
   """
 end
 
+defmodule Signpost.TestSite.AppMarkdown do
+  @moduledoc false
+  # The Markdown of pages a JavaScript app renders, from the data.
+
+  def render(conn) do
+    send(self(), {:app_markdown, conn.host, conn.request_path, conn.path_params})
+
+    case {conn.host, conn.path_params} do
+      {_host, %{"id" => "one"}} -> {:ok, "# Story one\n\nWritten in the app.\n"}
+      {_host, %{"id" => "bad"}} -> :oops
+      {"ana.example.com", %{"story_id" => id}} -> {:ok, "# Ana's story #{id}\n"}
+      _missing -> :not_found
+    end
+  end
+end
+
+defmodule Signpost.TestHosts do
+  @moduledoc false
+  # A policy for each host: the main site, a site for each user, and a
+  # host Signpost leaves alone.
+
+  defmodule UserSite do
+    @moduledoc false
+    use Signpost.Policy
+
+    defaults search: true, ai_input: false, ai_train: false
+
+    path "/", ai_input: true, markdown: true
+
+    path "/:story_id",
+      ai_input: true,
+      markdown: {Signpost.TestSite.AppMarkdown, :render},
+      examples: ["/s1"]
+  end
+
+  def for_conn(%Plug.Conn{host: "www.example.com"}), do: Signpost.TestPolicy
+  def for_conn(%Plug.Conn{host: "status.example.com"}), do: nil
+  def for_conn(_conn), do: UserSite
+end
+
 defmodule Signpost.TestSite do
   @moduledoc false
   # A site as an endpoint serves it: Signpost in front, then the pages.
@@ -34,6 +75,10 @@ defmodule Signpost.TestSite do
   plug Plug.Head
   plug Signpost, policy: Signpost.TestPolicy
   plug :pages
+
+  # A user's site: each story is a JavaScript app.
+  def pages(%Plug.Conn{host: "ana.example.com", path_info: [_story_id]} = conn, _opts),
+    do: app_shell(conn)
 
   def pages(conn, _opts) do
     case conn.path_info do
@@ -46,6 +91,9 @@ defmodule Signpost.TestSite do
           "About",
           ~s(<h1>About us</h1><p>We make <a href="/docs/start">docs</a>.</p>) <> filler()
         )
+
+      ["app" | _rest] ->
+        app_shell(conn)
 
       ["docs" | rest] ->
         docs(conn, rest)
@@ -74,6 +122,19 @@ defmodule Signpost.TestSite do
     do: conn |> put_resp_header("location", "/docs/start") |> send_resp(302, "")
 
   defp docs(conn, _other), do: send_resp(conn, 404, "Not found")
+
+  # What a React app's route sends: no content until JavaScript runs.
+  defp app_shell(conn) do
+    body = """
+    <!DOCTYPE html>
+    <html lang="en">
+      <head><meta charset="utf-8"><title>App</title><script defer src="/app.js"></script></head>
+      <body><div id="root"></div></body>
+    </html>
+    """
+
+    conn |> put_resp_content_type("text/html") |> send_resp(200, body)
+  end
 
   defp sitemap(conn) do
     urls = ~w(/ /about /docs/start /docs/guide /stories/one)

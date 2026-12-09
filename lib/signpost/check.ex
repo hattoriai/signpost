@@ -36,7 +36,9 @@ defmodule Signpost.Check do
   ## With a policy
 
   Given `policy:` (`Signpost.Policy`), the checks hold the page to the
-  policy's rules for its path, not to one rule for every site:
+  policy's rules for its path, not to one rule for every site. On a page
+  whose Markdown comes from a function, the rules about its HTML
+  (`server_html`, `semantics`, `read_budget`) warn instead of failing.
 
     * `:robots` passes when each checked bot may read the page exactly
       when the policy says it may. GPTBot blocked on a path with
@@ -57,6 +59,11 @@ defmodule Signpost.Check do
                   url :: String.t(),
                   headers :: [{String.t(), String.t()}] ->
                     {:ok, response()} | {:error, term()})
+
+  # Rules about the HTML. On a page whose Markdown comes from a function,
+  # agents read the function's Markdown: a failure here concerns search
+  # engines, and is a warning.
+  @html_rules [:server_html, :semantics, :read_budget]
 
   @rules [
     :robots,
@@ -92,13 +99,35 @@ defmodule Signpost.Check do
     robots = fetch.(:get, origin(uri) <> "/robots.txt", [])
     ctx = %{fetch: fetch, url: url, uri: uri, page: page, robots: robots, policy: policy}
 
-    for rule <- @rules, rule in rules do
-      if (markdown_rule?(rule) and policy) &&
-           not Signpost.Policy.markdown?(policy, uri.path || "/"),
-         do: skip(rule, "the policy does not serve #{uri.path} as Markdown"),
-         else: check(rule, ctx)
+    source = if policy, do: Signpost.Policy.markdown_source(policy, uri.path || "/"), else: :html
+
+    for rule <- @rules, rule in rules, do: result(rule, source, ctx)
+  end
+
+  defp result(rule, source, ctx) do
+    cond do
+      markdown_rule?(rule) and source == false ->
+        skip(rule, "the policy does not serve #{ctx.uri.path} as Markdown")
+
+      rule in @html_rules and is_tuple(source) ->
+        rule |> check(ctx) |> from_function(source)
+
+      true ->
+        check(rule, ctx)
     end
   end
+
+  defp from_function(%Result{status: :fail} = result, {module, function}) do
+    %{
+      result
+      | status: :warn,
+        detail:
+          result.detail <>
+            " (agents get the Markdown of #{inspect(module)}.#{function}/1; search engines read this HTML)"
+    }
+  end
+
+  defp from_function(result, _source), do: result
 
   # The rules about a page shown to agents. robots.txt, Content-Signal and
   # llms.txt are about the site, and hold on every page.

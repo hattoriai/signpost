@@ -193,10 +193,61 @@ What is not in that render, an agent does not see:
 * what appears only after an event, such as a tab or a "show more".
 
 Load the content that agents should read in `mount/3` or
-`handle_params/3` without those conditions. Signpost's own tests run a
-Phoenix endpoint with LiveView pages, and check all of this. The `server_html` check
-fails on a page whose first render has too little text.
+`handle_params/3` without those conditions. The `server_html` check
+fails on a page whose first render has too little text. Signpost's own
+tests run a Phoenix endpoint with LiveView pages, and check all of this.
 
+## Pages a JavaScript app renders
+
+A route that serves a React (or Vue, or Svelte) app sends HTML with no
+content until JavaScript runs, and agents do not run it. Two ways to give
+them the content, both on the server:
+
+* **Put it in the HTML.** The controller renders the same content inside
+  the element the app mounts on. The app replaces it in the browser;
+  agents and search engines read it. This needs no setting.
+* **Give Signpost a function** that writes the page's Markdown from your
+  data:
+
+  ```elixir
+  path "/stories/:id", markdown: {MyAppWeb.StoryMarkdown, :render}, examples: ["/stories/1"]
+  ```
+
+  ```elixir
+  def render(conn) do
+    case Stories.get_public(conn.host, conn.path_params["id"]) do
+      nil -> :not_found
+      story -> {:ok, "# #{story.title}\n\n#{story.summary}\n"}
+    end
+  end
+  ```
+
+  `conn.request_path` is the page's path, `conn.path_params` has the
+  pattern's named segments, and `conn.host` is there for content that
+  depends on it. Search engines still read the empty HTML; the checks
+  warn about it, and do not fail.
+
+Patterns are written as routes: `"/stories/:id"`, `"/:story_id"`,
+`"/docs/*"`. robots.txt has no way to say "one segment", so Signpost
+writes the closest rules it can, and `mix signpost.check --static`
+reports where they still differ from the policy.
+
+## A policy for each host
+
+An app with a site for each user (`ana.example.com`) can give each host
+its own policy, and so its own `robots.txt`:
+
+```elixir
+plug Signpost, policy: {MyAppWeb.AgentPolicy, :for_conn}
+
+def for_conn(%Plug.Conn{host: "example.com"}), do: MyAppWeb.AgentPolicy.Main
+def for_conn(_conn), do: MyAppWeb.AgentPolicy.UserSite
+```
+
+Return `nil` for a host Signpost should leave alone. Test each one:
+`Signpost.Test.assert_policy(Endpoint, MyAppWeb.AgentPolicy.UserSite, host: "ana.example.com")`.
+
+## Web servers and caches
 
 `/robots.txt` and `/llms.txt` cannot be fingerprinted as assets are:
 crawlers always ask for the same address. Their cache time is the

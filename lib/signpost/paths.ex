@@ -53,21 +53,56 @@ defmodule Signpost.Paths do
     matches?(path, patterns) and not matches?(path, except)
   end
 
-  @doc "Whether `path` matches any of `patterns`."
+  @doc """
+  Whether `path` matches any of `patterns`.
+
+  A pattern is written as a Phoenix route: literal segments, named
+  segments (`:id`) that match one segment, and a last `*` that matches
+  one or more segments.
+
+      iex> Signpost.Paths.matches?("/stories/42", ["/stories/:id"])
+      true
+      iex> Signpost.Paths.matches?("/stories/42/edit", ["/stories/:id"])
+      false
+      iex> Signpost.Paths.matches?("/docs/a/b", ["/docs/*"])
+      true
+      iex> Signpost.Paths.matches?("/docs/", ["/docs/*"])
+      false
+
+  A named segment does not match a segment with a dot in it, such as
+  `favicon.ico`: a page's address has none.
+  """
   @spec matches?(String.t(), patterns()) :: boolean()
   def matches?(path, :all), do: page_like?(path)
 
   def matches?(path, patterns) when is_list(patterns),
-    do: Enum.any?(patterns, &pattern_matches?(&1, path))
+    do: Enum.any?(patterns, &match?({:ok, _}, params(&1, path)))
 
-  defp pattern_matches?(pattern, path) do
-    if String.ends_with?(pattern, "*") do
-      prefix = String.trim_trailing(pattern, "*")
-      String.starts_with?(path, prefix) and path != prefix
-    else
-      pattern == path
-    end
+  @doc """
+  The values of a pattern's named segments in `path`, or `:error` when
+  the pattern does not match.
+
+      iex> Signpost.Paths.params("/:handle/stories/:id", "/ana/stories/42")
+      {:ok, %{"handle" => "ana", "id" => "42"}}
+      iex> Signpost.Paths.params("/about", "/pricing")
+      :error
+  """
+  @spec params(pattern(), String.t()) :: {:ok, %{String.t() => String.t()}} | :error
+  def params(pattern, path),
+    do: segments(String.split(pattern, "/"), String.split(path, "/"), %{})
+
+  defp segments(["*"], rest, acc) when rest not in [[], [""]], do: {:ok, acc}
+
+  defp segments([":" <> name | pattern], [segment | path], acc)
+       when segment != "" and name != "" do
+    if String.contains?(segment, "."),
+      do: :error,
+      else: segments(pattern, path, Map.put(acc, name, segment))
   end
+
+  defp segments([same | pattern], [same | path], acc), do: segments(pattern, path, acc)
+  defp segments([], [], acc), do: {:ok, acc}
+  defp segments(_pattern, _path, _acc), do: :error
 
   defp page_like?(path) do
     String.ends_with?(path, "/") or

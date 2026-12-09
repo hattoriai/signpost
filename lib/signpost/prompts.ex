@@ -80,6 +80,7 @@ defmodule Signpost.Prompts do
   defp yes(nil), do: "-"
   defp yes(true), do: "yes"
   defp yes(false), do: "no"
+  defp yes({module, function}), do: "`#{inspect(module)}.#{function}/1`"
 
   @doc """
   Copies `text` to the clipboard with the first tool there is: `pbcopy`,

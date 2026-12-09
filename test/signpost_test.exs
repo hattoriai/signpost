@@ -1,6 +1,8 @@
 defmodule SignpostTest do
   use ExUnit.Case, async: true
 
+  alias Signpost.TestHosts.UserSite
+
   import Plug.Conn
   import Plug.Test
 
@@ -107,6 +109,106 @@ defmodule SignpostTest do
       assert ["text/html" <> _] = get_resp_header(conn, "content-type")
       assert get_resp_header(conn, "link") == []
       refute conn.resp_body =~ "text/markdown"
+    end
+  end
+
+  describe "Markdown from a function, for a page a JavaScript app renders" do
+    test "serves the function's Markdown at the Markdown address and on Accept" do
+      for {path, accept, vary} <- [
+            {"/app/one.md", "*/*", []},
+            {"/app/one", "text/markdown", ["Accept, Accept-Encoding"]}
+          ] do
+        conn = get(path, [{"accept", accept}])
+
+        assert conn.status == 200
+        assert conn.resp_body == "# Story one\n\nWritten in the app.\n"
+        assert ["text/markdown; charset=utf-8"] = get_resp_header(conn, "content-type")
+
+        assert get_resp_header(conn, "link") == [
+                 ~s(<http://www.example.com/app/one>; rel="canonical")
+               ]
+
+        assert get_resp_header(conn, "vary") == vary
+        # The page's path and the pattern's named segments, for .md too.
+        assert_received {:app_markdown, "www.example.com", "/app/one", %{"id" => "one"}}
+      end
+    end
+
+    test "the HTML shell still gets the alternate link" do
+      conn = get("/app/one")
+      assert conn.resp_body =~ ~s(<div id="root"></div>)
+
+      assert [~s(<http://www.example.com/app/one.md>; rel="alternate"; type="text/markdown")] =
+               get_resp_header(conn, "link")
+    end
+
+    test ":not_found answers 404 at the Markdown address, and leaves the page to the app" do
+      assert get("/app/missing.md").status == 404
+
+      conn = get("/app/missing", [{"accept", "text/markdown"}])
+      assert conn.resp_body =~ ~s(<div id="root">)
+      assert get_resp_header(conn, "vary") == ["Accept, Accept-Encoding"]
+    end
+
+    test "any other answer is a mistake, and says so" do
+      assert_raise ArgumentError, ~r/returns \{:ok, markdown\} or :not_found, not :oops/, fn ->
+        get("/app/bad.md")
+      end
+    end
+  end
+
+  describe "a policy for each host" do
+    defp on(host, path, headers \\ []) do
+      opts = Signpost.init(policy: {Signpost.TestHosts, :for_conn})
+
+      conn =
+        Enum.reduce(headers, %{Plug.Test.conn(:get, path) | host: host}, fn {k, v}, conn ->
+          put_req_header(conn, k, v)
+        end)
+
+      # The pages without TestSite's own Signpost.
+      conn |> Signpost.call(opts) |> then(&if(&1.halted, do: &1, else: TestSite.pages(&1, [])))
+    end
+
+    test "each host gets its own robots.txt" do
+      assert on("www.example.com", "/robots.txt").resp_body ==
+               Signpost.Policy.robots(Signpost.TestPolicy.__signpost__())
+
+      user = on("ana.example.com", "/robots.txt").resp_body
+      assert user == Signpost.Policy.robots(UserSite.__signpost__())
+      assert user =~ "Content-Signal: search=yes, ai-input=no, ai-train=no"
+    end
+
+    test "a user's story, by its own named segment, from the function" do
+      conn = on("ana.example.com", "/s1.md")
+      assert conn.resp_body == "# Ana's story s1\n"
+      assert_received {:app_markdown, "ana.example.com", "/s1", %{"story_id" => "s1"}}
+
+      # The same path on the main site is not a story.
+      assert on("www.example.com", "/s1.md").status == 404
+    end
+
+    test "a named segment never matches a file, so assets pass through" do
+      opts = Signpost.init(policy: {Signpost.TestHosts, :for_conn})
+
+      conn =
+        %{Plug.Test.conn(:get, "/favicon.ico") | host: "ana.example.com"}
+        |> put_req_header("accept", "image/avif,image/*")
+        |> Signpost.call(opts)
+
+      refute conn.halted
+      assert conn.status == nil
+      assert Map.get(conn.private, :before_send, []) == []
+    end
+
+    test "nil leaves a host alone" do
+      opts = Signpost.init(policy: {Signpost.TestHosts, :for_conn})
+
+      conn =
+        Signpost.call(%{Plug.Test.conn(:get, "/robots.txt") | host: "status.example.com"}, opts)
+
+      refute conn.halted
+      assert conn.status == nil
     end
   end
 

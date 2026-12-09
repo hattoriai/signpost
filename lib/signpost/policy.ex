@@ -30,7 +30,10 @@ defmodule Signpost.Policy do
     * `:ai_train` - models may be trained on it (`Signpost.Bots.training/0`
       and the training token).
     * `:markdown` - serve it as Markdown too, with its Link headers.
-      Default: `false`, so you choose the pages.
+      Default: `false`, so you choose the pages. `true` makes the
+      Markdown from the HTML the page renders. `{Module, :function}`
+      makes it from your function, for a page whose HTML is a shell that
+      JavaScript fills in (see "Markdown from a function").
     * `:examples` - for a `*` pattern: real paths under it, which the
       checks visit. The checks also find paths in the sitemap.
 
@@ -39,14 +42,51 @@ defmodule Signpost.Policy do
 
   ## Patterns, and which rule wins
 
-  A pattern is a path (`"/about"`, `"/docs/"`) or a path that ends in `*`
-  (`"/docs/*"`: everything below `/docs/`). For a path, every rule whose
+  A pattern is written as a Phoenix route: a path (`"/about"`), a path
+  with named segments (`"/stories/:id"`, `"/:story_id"`: one segment, with
+  no dot), or a path that ends in `*` (`"/docs/*"`: everything below
+  `/docs/`). For a path, every rule whose
   pattern matches applies, from the shortest pattern to the longest, over
   `defaults`. A longer pattern changes only what it names, as in
   robots.txt, where the longest rule wins.
 
   `disallow "/admin/*"` is `path "/admin/*", search: false, ai_input:
   false, ai_train: false, markdown: false`: no crawler reads it.
+
+  ## Markdown from a function
+
+  A page that a JavaScript app (React, Vue, Svelte) renders in the
+  browser sends HTML with no content: agents, which do not run
+  JavaScript, would get nothing. Give the page a function that writes its
+  Markdown from your data:
+
+      path "/stories/:id", markdown: {MyAppWeb.StoryMarkdown, :render}, examples: ["/stories/1"]
+
+      defmodule MyAppWeb.StoryMarkdown do
+        def render(conn) do
+          case Stories.get_public(conn.host, conn.path_params["id"]) do
+            nil -> :not_found
+            story -> {:ok, "# \#{story.title}\\n\\n\#{story.summary}\\n"}
+          end
+        end
+      end
+
+  Signpost calls `function(conn)` before the router. In `conn`:
+
+    * `request_path` is the page's path: `/stories/1`, also when the
+      request was for `/stories/1.md`;
+    * `path_params` has the pattern's named segments;
+    * `host` is the request's host, for content that depends on it (a
+      subdomain for each user);
+    * the session is there if the endpoint fetched it before Signpost.
+
+  The function returns `{:ok, markdown}`, or `:not_found`: the Markdown
+  address then answers 404, and the page's own address is left to the
+  app.
+
+  Search engines still read the HTML. Where search matters, put the same
+  content in the HTML the server sends, inside the element the app mounts
+  on: the app replaces it, and you need no function.
 
   ## Without a module
 
@@ -107,7 +147,7 @@ defmodule Signpost.Policy do
     entries = env.module |> Module.get_attribute(:signpost) |> Enum.reverse()
     policy = build!(entries, env)
 
-    for {:warning, message} <- lint(policy),
+    for {:warning, message} <- lint(policy, functions: false),
         do: IO.warn("#{inspect(env.module)}: #{message}", Macro.Env.stacktrace(env))
 
     quote do
@@ -248,6 +288,9 @@ defmodule Signpost.Policy do
     %{pattern: pattern, settings: settings!(settings, env, pattern), examples: examples}
   end
 
+  defp valid_setting?(:markdown, {module, function}), do: is_atom(module) and is_atom(function)
+  defp valid_setting?(_key, value), do: is_boolean(value)
+
   defp settings!(settings, env, where) do
     unknown = Keyword.keys(settings) -- @settings
 
@@ -258,9 +301,12 @@ defmodule Signpost.Policy do
           "#{where}: unknown settings #{inspect(unknown)}; use #{inspect(@settings)}"
         )
 
-    for {key, value} <- settings,
-        not is_boolean(value),
-        do: raise_compile(env, "#{where}: #{key} is true or false, not #{inspect(value)}")
+    for {key, value} <- settings, not valid_setting?(key, value) do
+      expected =
+        if key == :markdown, do: "true, false or {Module, :function}", else: "true or false"
+
+      raise_compile(env, "#{where}: #{key} is #{expected}, not #{inspect(value)}")
+    end
 
     Map.new(settings)
   end
@@ -289,7 +335,36 @@ defmodule Signpost.Policy do
 
   @doc "Whether `path` is served as Markdown too."
   @spec markdown?(t(), String.t()) :: boolean()
-  def markdown?(policy, path), do: Map.get(settings(policy, path), :markdown, false)
+  def markdown?(policy, path), do: markdown_source(policy, path) != false
+
+  @doc """
+  The values of the named segments in `path`, from every rule that
+  matches it, the longer pattern last.
+  """
+  @spec params(t(), String.t()) :: %{String.t() => String.t()}
+  def params(%__MODULE__{} = policy, path) do
+    policy.rules
+    |> Enum.sort_by(&specificity(&1.pattern))
+    |> Enum.reduce(%{}, fn rule, acc ->
+      case Paths.params(rule.pattern, path) do
+        {:ok, params} -> Map.merge(acc, params)
+        :error -> acc
+      end
+    end)
+  end
+
+  @doc """
+  Where the Markdown of `path` comes from: `:html` (the page's HTML),
+  `{module, function}`, or `false` when it is not served as Markdown.
+  """
+  @spec markdown_source(t(), String.t()) :: :html | {module(), atom()} | false
+  def markdown_source(policy, path) do
+    case Map.get(settings(policy, path), :markdown, false) do
+      true -> :html
+      false -> false
+      {module, function} -> {module, function}
+    end
+  end
 
   @doc """
   Whether bots of `class` may read `path` under the policy: `:everyone`
@@ -314,18 +389,31 @@ defmodule Signpost.Policy do
   end
 
   # A longer pattern is more specific; an exact path wins over a * of the same length.
-  defp specificity(pattern),
-    do: {String.length(String.trim_trailing(pattern, "*")), not String.ends_with?(pattern, "*")}
+  # More literal segments is more specific, then more literal text, then
+  # an exact pattern over a * one, then fewer named segments.
+  defp specificity(pattern) do
+    segments = pattern |> String.split("/") |> Enum.reject(&(&1 == ""))
+    literal = Enum.reject(segments, &(&1 == "*" or String.starts_with?(&1, ":")))
+    named = Enum.count(segments, &String.starts_with?(&1, ":"))
+    {length(literal), String.length(Enum.join(literal)), not wildcard?(pattern), -named}
+  end
+
+  defp wildcard?(pattern), do: String.ends_with?(pattern, "*")
+  defp named?(pattern), do: String.contains?(pattern, "/:")
+
+  # A pattern that stands for many paths: the checks visit its examples.
+  defp many?(pattern), do: wildcard?(pattern) or named?(pattern)
 
   @doc """
   The `robots.txt` the policy asks for. Bots in a class get their own group
   only when the class reads something `*` does not, or does not read
-  something `*` does. Each group carries the defaults' Content Signals.
+  something `*` does. Each group carries the defaults' Content Signals,
+  except that a group of AI search bots or training bots that may read
+  some paths says yes to its own use: `ai-input=yes` or `ai-train=yes`.
+  Its `Allow` and `Disallow` lines say where.
   """
   @spec robots(t()) :: String.t()
   def robots(%__MODULE__{} = policy) do
-    signal = Robots.content_signal(Enum.map(@signals, &{&1, policy.defaults[&1]}))
-
     classes = [
       {:everyone, ["*"]},
       {:ai_search, Bots.search() ++ Bots.user()},
@@ -334,20 +422,42 @@ defmodule Signpost.Policy do
 
     groups =
       for {class, agents} <- classes, class == :everyone or differs?(policy, class) do
-        {agents, [signal | lines(policy, class)]}
+        {agents, [signal(policy, class) | lines(policy, class)]}
       end
 
     Robots.render_groups(groups ++ policy.groups, policy.sitemaps)
   end
 
-  defp differs?(policy, class) do
-    patterns = ["/" | Enum.map(policy.rules, & &1.pattern)]
+  # The defaults' signals. A group of AI search bots, or of training bots,
+  # that may read some paths says yes to its use on them: its Allow and
+  # Disallow lines say which.
+  defp signal(policy, class) do
+    opened? = Enum.any?(sample_paths(policy) ++ paths(policy), &allowed?(policy, class, &1))
 
-    Enum.any?(patterns, fn pattern ->
-      path = sample(pattern)
-      allowed?(policy, class, path) != allowed?(policy, :everyone, path)
-    end)
+    signals =
+      case class do
+        :ai_search when opened? -> %{policy.defaults | ai_input: true}
+        :training when opened? -> %{policy.defaults | ai_train: true}
+        _class -> policy.defaults
+      end
+
+    Robots.content_signal(Enum.map(@signals, &{&1, signals[&1]}))
   end
+
+  defp differs?(policy, class) do
+    policy
+    |> sample_paths()
+    |> Enum.any?(&(allowed?(policy, class, &1) != allowed?(policy, :everyone, &1)))
+  end
+
+  # A path for each rule, and for what lies below a named segment.
+  defp sample_paths(policy) do
+    ["/" | Enum.map(policy.rules, &sample(&1.pattern))] ++
+      for rule <- policy.rules, {_line, path} <- below(rule.pattern), do: path
+  end
+
+  defp verb(policy, class, path),
+    do: if(allowed?(policy, class, path), do: "Allow", else: "Disallow")
 
   defp lines(policy, class) do
     base = if allowed_by(policy.defaults, class), do: "Allow: /", else: "Disallow: /"
@@ -356,8 +466,12 @@ defmodule Signpost.Policy do
       policy.rules
       |> Enum.sort_by(&specificity(&1.pattern))
       |> Enum.flat_map(fn rule ->
-        verb = if allowed?(policy, class, sample(rule.pattern)), do: "Allow", else: "Disallow"
-        Enum.map(robots_paths(rule.pattern), &"#{verb}: #{&1}")
+        verb = verb(policy, class, sample(rule.pattern))
+
+        below =
+          for {line, path} <- below(rule.pattern), do: "#{verb(policy, class, path)}: #{line}"
+
+        Enum.map(robots_paths(rule.pattern), &"#{verb}: #{&1}") ++ below
       end)
 
     llms = if base == "Disallow: /" and class == :ai_search, do: ["Allow: /llms.txt"], else: []
@@ -366,7 +480,11 @@ defmodule Signpost.Policy do
 
   @doc """
   The robots.txt paths of a pattern: a `*` pattern is its prefix; a page is
-  itself, with a query, and its Markdown.
+  itself, with a query, and its Markdown. robots.txt cannot say "one
+  segment", so a named segment becomes `*`, which matches more (`/*$`
+  matches `/` too); a longer line gives the paths below the pattern their
+  own rule, and `lint/1` reports where robots.txt still differs from the
+  policy.
 
       iex> Signpost.Policy.robots_paths("/docs/*")
       ["/docs/"]
@@ -374,16 +492,32 @@ defmodule Signpost.Policy do
       ["/$", "/?", "/index.md$"]
       iex> Signpost.Policy.robots_paths("/about")
       ["/about$", "/about?", "/about.md$"]
+      iex> Signpost.Policy.robots_paths("/stories/:id")
+      ["/stories/*$", "/stories/*?", "/stories/*.md$"]
   """
   @spec robots_paths(String.t()) :: [String.t()]
   def robots_paths(pattern) do
-    if String.ends_with?(pattern, "*"),
-      do: [String.trim_trailing(pattern, "*")],
-      else: ["#{pattern}$", "#{pattern}?", "#{Paths.markdown_path(pattern)}$"]
+    robots = Regex.replace(~r{/:[^/]+}, pattern, "/*")
+
+    if wildcard?(pattern),
+      do: [String.trim_trailing(robots, "*")],
+      else: ["#{robots}$", "#{robots}?", "#{Paths.markdown_path(robots)}$"]
+  end
+
+  # robots.txt's * matches / too: "/*$" for "/:story" also matches
+  # "/a/b". A longer line gives the paths below the pattern their own rule.
+  defp below(pattern) do
+    if named?(pattern) and not wildcard?(pattern),
+      do: [
+        {Regex.replace(~r{/:[^/]+}, pattern, "/*") <> "/*", sample(pattern) <> "/signpost-sample"}
+      ],
+      else: []
   end
 
   # A path a pattern stands for: itself, or a path below its prefix.
   defp sample(pattern) do
+    pattern = Regex.replace(~r{/:[^/]+}, pattern, "/signpost-sample")
+
     if String.ends_with?(pattern, "*"),
       do: String.trim_trailing(pattern, "*") <> "signpost-sample",
       else: pattern
@@ -398,7 +532,7 @@ defmodule Signpost.Policy do
   def paths(%__MODULE__{} = policy) do
     policy.rules
     |> Enum.flat_map(fn rule ->
-      if String.ends_with?(rule.pattern, "*"), do: rule.examples, else: [rule.pattern]
+      if many?(rule.pattern), do: rule.examples, else: [rule.pattern]
     end)
     |> Enum.uniq()
   end
@@ -414,10 +548,13 @@ defmodule Signpost.Policy do
     * `ai_input: true` where `search` is false (search and answer bots
       read only what search engines may);
     * a robots.txt that does not say what the policy says, as a crawler
-      reads it.
+      reads it;
+    * a `markdown: {Module, :function}` that does not exist (left out with
+      `functions: false`, as at compile time, when the module may not be
+      compiled yet).
   """
-  @spec lint(t()) :: [{:error | :warning, String.t()}]
-  def lint(%__MODULE__{} = policy) do
+  @spec lint(t(), keyword()) :: [{:error | :warning, String.t()}]
+  def lint(%__MODULE__{} = policy, opts \\ []) do
     duplicates =
       policy.rules
       |> Enum.frequencies_by(& &1.pattern)
@@ -431,8 +568,9 @@ defmodule Signpost.Policy do
           do: {:error, "the example #{example} is not under #{rule.pattern}"}
 
     no_examples =
-      for %{pattern: pattern, examples: [], settings: %{markdown: true}} <- policy.rules,
-          String.ends_with?(pattern, "*"),
+      for %{pattern: pattern, examples: [], settings: %{markdown: markdown}} <- policy.rules,
+          markdown != false,
+          many?(pattern),
           do:
             {:warning,
              "#{pattern} has no examples: the checks find its pages only in the sitemap"}
@@ -442,14 +580,25 @@ defmodule Signpost.Policy do
           not settings(policy, sample(pattern)).search,
           do: {:warning, "#{pattern}: ai_input: true has no effect where search is false"}
 
-    duplicates ++ examples ++ no_examples ++ input_without_search ++ robots_problems(policy)
+    functions =
+      if Keyword.get(opts, :functions, true) do
+        for %{pattern: pattern, settings: %{markdown: {module, function}}} <- policy.rules,
+            not (Code.ensure_loaded?(module) and function_exported?(module, function, 1)),
+            do: {:error, "#{pattern}: #{inspect(module)}.#{function}/1 does not exist"}
+      else
+        []
+      end
+
+    duplicates ++
+      examples ++ no_examples ++ functions ++ input_without_search ++ robots_problems(policy)
   end
 
   # The generated robots.txt, read back by a crawler's rules, against the policy.
   defp robots_problems(policy) do
     parsed = policy |> robots() |> Robots.Parser.parse()
     agents = [{"*", :everyone}, {"OAI-SearchBot", :ai_search}, {"GPTBot", :training}]
-    paths = ["/" | Enum.map(policy.rules, &sample(&1.pattern))] ++ paths(policy)
+
+    paths = sample_paths(policy) ++ paths(policy)
 
     for path <- Enum.uniq(paths),
         {agent, class} <- agents,

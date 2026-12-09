@@ -28,3 +28,8 @@ and Signpost follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Prompts for coding agents: `mix signpost.prompt setup | policy |
   llms_txt | fix`, with `--copy`, and `mix signpost.check --prompt`.
 - `mix signpost.gen.llms_txt`, a first draft of `llms.txt` from the pages.
+- Patterns written as routes, with named segments (`"/stories/:id"`).
+- `markdown: {Module, :function}`, for pages a JavaScript app renders:
+  the function gets the `conn`, with the page's path, its named segments
+  and the host, and returns the Markdown.
+- `policy: {Module, :function}`, for a policy for each host.

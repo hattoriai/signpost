@@ -1,6 +1,8 @@
 defmodule Signpost.PolicyTest do
   use ExUnit.Case, async: true
 
+  alias Signpost.TestHosts.UserSite
+
   alias Signpost.Bots
   alias Signpost.Policy
   alias Signpost.Robots.Parser
@@ -61,6 +63,21 @@ defmodule Signpost.PolicyTest do
       end
     end
 
+    test "a group that may read some paths says yes to its own use there" do
+      user = UserSite |> Policy.fetch() |> Policy.robots()
+
+      assert [
+               "search=yes, ai-input=no, ai-train=no",
+               "search=yes, ai-input=yes, ai-train=no",
+               _training
+             ] =
+               Regex.scan(~r/Content-Signal: (.*)/, user, capture: :all_but_first)
+               |> List.flatten()
+
+      docs = TestPolicy |> Policy.fetch() |> Policy.robots()
+      assert docs =~ "Content-Signal: search=yes, ai-input=yes, ai-train=yes\nDisallow: /\n"
+    end
+
     test "puts each Content-Signal inside its group, and leaves out groups it does not need" do
       text = TestPolicy |> Policy.fetch() |> Policy.robots()
 
@@ -99,6 +116,72 @@ defmodule Signpost.PolicyTest do
 
       assert {:warning,
               "/guides/* has no examples: the checks find its pages only in the sitemap"} in problems
+    end
+  end
+
+  describe "named segments" do
+    test "are matched as a router matches them, and given to the function" do
+      policy = TestPolicy.__signpost__()
+
+      assert Policy.markdown_source(policy, "/app/one") ==
+               {Signpost.TestSite.AppMarkdown, :render}
+
+      assert Policy.params(policy, "/app/one") == %{"id" => "one"}
+      assert Policy.markdown_source(policy, "/app/one/more") == false
+      assert Policy.markdown_source(policy, "/about") == :html
+    end
+
+    test "a literal segment is more specific than a named one" do
+      policy =
+        Policy.new(
+          defaults: [search: true, ai_input: true, ai_train: false],
+          paths: [{"/:story", ai_train: true, examples: ["/s1"]}, {"/about", ai_train: false}]
+        )
+
+      assert Policy.settings(policy, "/s1").ai_train
+      refute Policy.settings(policy, "/about").ai_train
+    end
+
+    test "robots.txt follows them, and lint says where it cannot" do
+      user = UserSite.__signpost__()
+      parsed = user |> Policy.robots() |> Parser.parse()
+      assert Parser.allowed?(parsed, "OAI-SearchBot", "/s1")
+      refute Parser.allowed?(parsed, "OAI-SearchBot", "/s1/comments")
+      refute Enum.any?(Policy.lint(user), &match?({:error, _}, &1))
+    end
+
+    test "lint reports what robots.txt cannot say: /*$ matches / too" do
+      policy =
+        Policy.new(
+          defaults: [search: true, ai_input: false, ai_train: false],
+          paths: [{"/:story", ai_input: true, examples: ["/s1"]}]
+        )
+
+      assert {:error, "robots.txt does not say what the policy says for OAI-SearchBot on /"} in Policy.lint(
+               policy
+             )
+    end
+  end
+
+  describe "Markdown from a function" do
+    test "a missing function is an error, but not at compile time" do
+      missing =
+        Policy.new(
+          defaults: [search: true, ai_input: true, ai_train: false],
+          paths: [{"/app/*", markdown: {Signpost.Nowhere, :render}, examples: ["/app/1"]}]
+        )
+
+      assert {:error, "/app/*: Signpost.Nowhere.render/1 does not exist"} in Policy.lint(missing)
+      refute Enum.any?(Policy.lint(missing, functions: false), &match?({:error, _}, &1))
+    end
+
+    test "takes a module and a function, nothing else" do
+      assert_raise ArgumentError, ~r/markdown is true, false or \{Module, :function\}/, fn ->
+        Policy.new(
+          defaults: [search: true, ai_input: true, ai_train: false],
+          paths: [{"/x", markdown: "yes"}]
+        )
+      end
     end
   end
 

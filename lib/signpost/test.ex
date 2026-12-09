@@ -107,7 +107,9 @@ defmodule Signpost.Test do
     host = Keyword.get(opts, :host, "www.example.com")
 
     patterns =
-      for %{pattern: pattern} <- policy.rules, String.ends_with?(pattern, "*"), do: pattern
+      for %{pattern: pattern} <- policy.rules,
+          String.ends_with?(pattern, "*") or String.contains?(pattern, "/:"),
+          do: pattern
 
     case fetch(plug).(:get, "http://#{host}/sitemap.xml", []) do
       {:ok, %{status: 200, body: body}} ->
