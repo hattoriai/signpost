@@ -193,7 +193,8 @@ What is not in that render, an agent does not see:
 * what appears only after an event, such as a tab or a "show more".
 
 Load the content that agents should read in `mount/3` or
-`handle_params/3` without those conditions. The `server_html` check
+`handle_params/3` without those conditions. Signpost's own tests run a
+Phoenix endpoint with LiveView pages, and check all of this. The `server_html` check
 fails on a page whose first render has too little text.
 
 

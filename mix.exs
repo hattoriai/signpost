@@ -49,7 +49,10 @@ defmodule Signpost.MixProject do
       {:ex_doc, "~> 0.34", only: :dev, runtime: false},
       # Both web servers Phoenix runs on, for the tests over HTTP.
       {:bandit, "~> 1.5", only: :test},
-      {:plug_cowboy, "~> 2.7", only: :test}
+      {:plug_cowboy, "~> 2.7", only: :test},
+      # A real LiveView page behind Signpost, for test/signpost/live_view_test.exs.
+      {:phoenix, "~> 1.8", only: :test},
+      {:phoenix_live_view, "~> 1.1", only: :test}
     ]
   end
 
