@@ -1,0 +1,135 @@
+defmodule SignpostTest do
+  use ExUnit.Case, async: true
+
+  import Plug.Conn
+  import Plug.Test
+
+  alias Signpost.TestSite
+
+  @markdown "text/markdown; charset=utf-8"
+
+  defp get(path, headers \\ []) do
+    headers
+    |> Enum.reduce(conn(:get, path), fn {k, v}, conn -> put_req_header(conn, k, v) end)
+    |> TestSite.call(TestSite.init([]))
+  end
+
+  describe "a page's Markdown address" do
+    test "serves the page as Markdown, with a canonical link to the page" do
+      conn = get("/about.md")
+
+      assert conn.status == 200
+      assert get_resp_header(conn, "content-type") == [@markdown]
+
+      assert get_resp_header(conn, "link") == [
+               ~s(<https://www.example.com/about>; rel="canonical")
+             ]
+
+      assert conn.resp_body =~ "# About us\n\nWe make [docs](http://www.example.com/docs/start)."
+      refute conn.resp_body =~ "Home"
+      refute conn.resp_body =~ "©"
+    end
+
+    test "/index.md is /, and a * pattern covers the pages below it" do
+      assert get("/index.md").resp_body =~ "# Welcome"
+      assert get("/docs/start.md").resp_body =~ "```\nmix run\n```"
+    end
+
+    test "is Markdown whatever the Accept header says" do
+      conn = get("/about.md", [{"accept", "image/png"}])
+      assert get_resp_header(conn, "content-type") == [@markdown]
+    end
+
+    test "passes through what is not a page whole: not pages, exceptions, redirects, 404" do
+      assert get("/contact.md").status == 404
+      assert get("/docs/private.md").status == 404
+      assert get("/docs/moved.md").status == 302
+      assert get("/nope.md").status == 404
+    end
+
+    test "HEAD gets the headers" do
+      conn = :head |> conn("/about.md") |> TestSite.call(TestSite.init([]))
+      assert conn.status == 200
+      assert get_resp_header(conn, "content-type") == [@markdown]
+      assert conn.resp_body == ""
+    end
+  end
+
+  describe "a page's own address" do
+    test "answers Accept: text/markdown with Markdown, varying on Accept" do
+      conn = get("/about", [{"accept", "text/markdown"}])
+
+      assert get_resp_header(conn, "content-type") == [@markdown]
+      assert get_resp_header(conn, "vary") == ["Accept, Accept-Encoding"]
+    end
+
+    test "answers a browser with HTML that links to the Markdown, in a header and in <head>" do
+      conn = get("/about", [{"accept", "text/html,application/xhtml+xml,*/*;q=0.8"}])
+
+      assert ["text/html" <> _] = get_resp_header(conn, "content-type")
+      assert get_resp_header(conn, "vary") == ["Accept, Accept-Encoding"]
+
+      assert get_resp_header(conn, "link") ==
+               [~s(<http://www.example.com/about.md>; rel="alternate"; type="text/markdown")]
+
+      [head, _] = String.split(conn.resp_body, "</head>")
+
+      assert head =~
+               ~s(<link rel="alternate" type="text/markdown" href="http://www.example.com/about.md">)
+
+      assert conn.assigns.signpost_markdown_url == "http://www.example.com/about.md"
+    end
+
+    test "answers 406 when neither type is acceptable" do
+      conn = get("/", [{"accept", "image/png"}])
+
+      assert conn.status == 406
+      assert get_resp_header(conn, "vary") == ["Accept, Accept-Encoding"]
+    end
+
+    test "with not_acceptable: :html, answers with the HTML instead" do
+      opts = Signpost.init(pages: ["/"], not_acceptable: :html)
+
+      conn =
+        conn(:get, "/")
+        |> put_req_header("accept", "image/png")
+        |> Signpost.call(opts)
+        |> put_resp_content_type("text/html")
+        |> send_resp(200, "<html><head></head><body></body></html>")
+
+      assert conn.status == 200
+      assert conn.resp_body =~ ~s(type="text/markdown")
+    end
+
+    test "leaves pages it does not cover alone" do
+      conn = get("/contact", [{"accept", "text/markdown"}])
+
+      assert ["text/html" <> _] = get_resp_header(conn, "content-type")
+      assert get_resp_header(conn, "link") == []
+      refute conn.resp_body =~ "text/markdown"
+    end
+  end
+
+  test "serves robots.txt and llms.txt" do
+    robots = get("/robots.txt")
+    assert ["text/plain" <> _] = get_resp_header(robots, "content-type")
+    assert robots.resp_body =~ "Content-Signal: search=yes, ai-input=yes, ai-train=no"
+
+    llms = get("/llms.txt")
+    assert llms.resp_body =~ "# Test Site"
+  end
+
+  test "the :url option makes the addresses" do
+    opts = Signpost.init(pages: ["/"], url: "https://example.org/")
+
+    conn =
+      conn(:get, "/")
+      |> Signpost.call(opts)
+      |> put_resp_content_type("text/html")
+      |> send_resp(200, "<html><head></head><body><main><h1>Hi</h1></main></body></html>")
+
+    assert get_resp_header(conn, "link") == [
+             ~s(<https://example.org/index.md>; rel="alternate"; type="text/markdown")
+           ]
+  end
+end
