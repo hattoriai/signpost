@@ -29,6 +29,14 @@ defmodule Signpost.Policy do
       people (`Signpost.Bots.search/0` and `user/0`).
     * `:ai_train` - models may be trained on it (`Signpost.Bots.training/0`
       and the training token).
+    * `:index` - search engines may list it in their results. Default:
+      `true`. `index: false` sends `X-Robots-Tag: noindex` with the page
+      and its Markdown, and needs `search: true`: a crawler reads
+      `noindex` only on a page it may fetch. See "Out of search results".
+    * `:robots_tag` - more `X-Robots-Tag` values, as the header writes
+      them: `["nosnippet"]` for every crawler, `["googlebot:
+      max-snippet:0"]` for one. Default: `[]`. A longer pattern's list
+      replaces a shorter one's.
     * `:markdown` - serve it as Markdown too, with its Link headers.
       Default: `false`, so you choose the pages. `true` makes the
       Markdown from the HTML the page renders. `{Module, :function}`
@@ -52,6 +60,31 @@ defmodule Signpost.Policy do
 
   `disallow "/admin/*"` is `path "/admin/*", search: false, ai_input:
   false, ai_train: false, markdown: false`: no crawler reads it.
+
+  ## Out of search results
+
+  `search: false` closes a path in robots.txt: crawlers do not fetch it.
+  It does not keep the path out of search results. A search engine that
+  finds a link to it may list its address, without a snippet, because it
+  never reads the page that would say no.
+
+  To keep a page out of results, let crawlers fetch it and tell them not
+  to list it:
+
+      path "/drafts/*", index: false, examples: ["/drafts/one"]
+
+  The plug then sends `X-Robots-Tag: noindex` with every answer on those
+  paths, the Markdown too; robots.txt does not change. `lint/1` reports
+  `index: false` where `search` is false, and the checks report a page
+  whose own `noindex` the policy does not say, or the other way round.
+
+  `robots_tag:` sends other directives, for every crawler or for one:
+
+      path "/stories/*", robots_tag: ["noimageindex", "googlebot: max-snippet:50"]
+
+  Google and Bing read `X-Robots-Tag`; other crawlers may not. Signpost
+  writes no other `<meta>` tags (description, Open Graph): those belong
+  to your templates.
 
   ## Markdown from a function
 
@@ -99,7 +132,7 @@ defmodule Signpost.Policy do
   alias Signpost.Robots
 
   @signals [:search, :ai_input, :ai_train]
-  @settings @signals ++ [:markdown]
+  @settings @signals ++ [:index, :robots_tag, :markdown]
 
   defstruct defaults: %{},
             rules: [],
@@ -112,7 +145,9 @@ defmodule Signpost.Policy do
           optional(:search) => boolean(),
           optional(:ai_input) => boolean(),
           optional(:ai_train) => boolean(),
-          optional(:markdown) => boolean()
+          optional(:index) => boolean(),
+          optional(:robots_tag) => [String.t()],
+          optional(:markdown) => boolean() | {module(), atom()}
         }
   @type rule :: %{pattern: String.t(), settings: settings(), examples: [String.t()]}
   @type t :: %__MODULE__{
@@ -238,7 +273,11 @@ defmodule Signpost.Policy do
     rules = for {:path, {pattern, settings}} <- entries, do: rule!(pattern, settings, env)
 
     %__MODULE__{
-      defaults: Map.put_new(defaults, :markdown, false),
+      defaults:
+        defaults
+        |> Map.put_new(:markdown, false)
+        |> Map.put_new(:index, true)
+        |> Map.put_new(:robots_tag, []),
       rules: rules,
       sitemaps: for({:sitemap, url} <- entries, do: url),
       llms_txt:
@@ -289,7 +328,29 @@ defmodule Signpost.Policy do
   end
 
   defp valid_setting?(:markdown, {module, function}), do: is_atom(module) and is_atom(function)
+  defp valid_setting?(:robots_tag, values), do: is_list(values)
   defp valid_setting?(_key, value), do: is_boolean(value)
+
+  defp expected(:markdown), do: "true, false or {Module, :function}"
+  defp expected(:robots_tag), do: ~s(a list of X-Robots-Tag values, as ["nosnippet"])
+  defp expected(_key), do: "true or false"
+
+  # Each value parses, and none says noindex to every crawler: index: false
+  # says that, and the checks read it there.
+  defp robots_tag!(values, env, where) do
+    for value <- values do
+      case Signpost.RobotsTag.parse_entry(value) do
+        {:ok, {nil, directives}} -> every_crawler!(value, directives, env, where)
+        {:ok, _for_one_crawler} -> :ok
+        {:error, message} -> raise_compile(env, "#{where}: robots_tag: #{message}")
+      end
+    end
+  end
+
+  defp every_crawler!(value, directives, env, where) do
+    if "noindex" in directives,
+      do: raise_compile(env, "#{where}: write index: false, not #{inspect(value)} in robots_tag")
+  end
 
   defp settings!(settings, env, where) do
     unknown = Keyword.keys(settings) -- @settings
@@ -301,12 +362,11 @@ defmodule Signpost.Policy do
           "#{where}: unknown settings #{inspect(unknown)}; use #{inspect(@settings)}"
         )
 
-    for {key, value} <- settings, not valid_setting?(key, value) do
-      expected =
-        if key == :markdown, do: "true, false or {Module, :function}", else: "true or false"
+    for {key, value} <- settings,
+        not valid_setting?(key, value),
+        do: raise_compile(env, "#{where}: #{key} is #{expected(key)}, not #{inspect(value)}")
 
-      raise_compile(env, "#{where}: #{key} is #{expected}, not #{inspect(value)}")
-    end
+    if values = settings[:robots_tag], do: robots_tag!(values, env, where)
 
     Map.new(settings)
   end
@@ -364,6 +424,26 @@ defmodule Signpost.Policy do
       false -> false
       {module, function} -> {module, function}
     end
+  end
+
+  @doc """
+  The `X-Robots-Tag` lines of `path`: `noindex` where it may not be
+  listed (`index: false`), then its `robots_tag` values. Empty for most
+  paths.
+
+      iex> policy = Signpost.Policy.new(
+      ...>   defaults: [search: true, ai_input: true, ai_train: false],
+      ...>   paths: [{"/drafts/*", index: false, robots_tag: ["googlebot: nosnippet"]}]
+      ...> )
+      iex> Signpost.Policy.robots_tag(policy, "/drafts/one")
+      ["noindex", "googlebot: nosnippet"]
+      iex> Signpost.Policy.robots_tag(policy, "/about")
+      []
+  """
+  @spec robots_tag(t(), String.t()) :: [String.t()]
+  def robots_tag(%__MODULE__{} = policy, path) do
+    settings = settings(policy, path)
+    Signpost.RobotsTag.lines(Map.get(settings, :index, true), Map.get(settings, :robots_tag, []))
   end
 
   @doc """
@@ -563,6 +643,9 @@ defmodule Signpost.Policy do
       the sitemap);
     * `ai_input: true` where `search` is false (search and answer bots
       read only what search engines may);
+    * `index: false` where `search` is false: crawlers that may not fetch
+      the page never read its `noindex`;
+    * a `robots_tag` directive that neither Google nor Bing documents;
     * a robots.txt that does not say what the policy says, as a crawler
       reads it;
     * a `markdown: {Module, :function}` that does not exist (left out with
@@ -596,6 +679,22 @@ defmodule Signpost.Policy do
           not settings(policy, sample(pattern)).search,
           do: {:warning, "#{pattern}: ai_input: true has no effect where search is false"}
 
+    index_without_search =
+      for {where, settings, path} <- index_rules(policy),
+          settings[:index] == false,
+          not settings(policy, path).search,
+          do:
+            {:error,
+             "#{where}: index: false needs search: true; crawlers that may not fetch a page " <>
+               "never read its noindex, and may list its address from links"}
+
+    unknown_directives =
+      for {where, settings, _path} <- index_rules(policy),
+          directive <- Signpost.RobotsTag.unknown(Map.get(settings, :robots_tag, [])),
+          do:
+            {:warning,
+             "#{where}: robots_tag #{inspect(directive)} is not a directive Google or Bing documents"}
+
     functions =
       if Keyword.get(opts, :functions, true) do
         for %{pattern: pattern, settings: %{markdown: {module, function}}} <- policy.rules,
@@ -606,7 +705,18 @@ defmodule Signpost.Policy do
       end
 
     duplicates ++
-      examples ++ no_examples ++ functions ++ input_without_search ++ robots_problems(policy)
+      examples ++
+      no_examples ++
+      functions ++
+      input_without_search ++
+      index_without_search ++ unknown_directives ++ robots_problems(policy)
+  end
+
+  # The defaults and each rule, with the settings each names itself, and a
+  # path it stands for.
+  defp index_rules(policy) do
+    [{"defaults", policy.defaults, "/signpost-default-sample"}] ++
+      for rule <- policy.rules, do: {rule.pattern, rule.settings, sample(rule.pattern)}
   end
 
   # The generated robots.txt, read back by a crawler's rules, against the policy.

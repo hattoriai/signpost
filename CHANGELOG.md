@@ -7,6 +7,31 @@ and Signpost follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `index: false`, to keep a path out of search results: the plug sends
+  `X-Robots-Tag: noindex` with every answer on it, its Markdown too, and
+  leaves it open in robots.txt so crawlers can read that. `search: false`
+  only closes a path in robots.txt, and a search engine may still list
+  its address from links.
+- `robots_tag:`, for other `X-Robots-Tag` directives, for every crawler
+  (`"nosnippet"`) or for one (`"googlebot: max-snippet:50"`).
+  `Signpost.Policy.robots_tag/2` gives the lines for a path, and
+  `Signpost.RobotsTag` reads and writes the header and `<meta
+  name="robots">`.
+- `Signpost.Policy.lint/1` reports `index: false` where `search` is
+  false, as an error, and a `robots_tag` directive that neither Google
+  nor Bing documents, as a warning.
+- An `indexing` check rule: it fails on a page whose `noindex` the
+  policy does not say, or the other way round, and on a missing
+  `robots_tag` value. It warns about a `noindex` that robots.txt hides
+  from crawlers. It runs on every page, also without a policy.
+
+### Changed
+
+- `mix signpost.check` and `Signpost.Test` run 11 rules on a page served
+  as Markdown, and 4 on others: the new `indexing` rule.
+
 ## [0.1.1]
 
 ### Fixed

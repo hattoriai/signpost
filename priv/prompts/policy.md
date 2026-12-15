@@ -32,6 +32,10 @@ Also ask:
 
 - Which paths must no crawler read at all? (admin, account, API) These
   become `disallow`.
+- Which public pages must stay out of search results, though anyone with
+  the link may see them? (drafts, unlisted pages, thank-you pages) These
+  get `index: false`, with `search: true`: closing them in robots.txt
+  does not keep their addresses out of results.
 - Is there a sitemap? At what URL?
 - Should the site have an `/llms.txt`? (`mix signpost.prompt llms_txt`)
 

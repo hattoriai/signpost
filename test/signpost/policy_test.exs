@@ -22,6 +22,8 @@ defmodule Signpost.PolicyTest do
                search: true,
                ai_input: true,
                ai_train: false,
+               index: true,
+               robots_tag: [],
                markdown: false
              }
 
@@ -29,11 +31,20 @@ defmodule Signpost.PolicyTest do
                search: true,
                ai_input: true,
                ai_train: true,
+               index: true,
+               robots_tag: [],
                markdown: true
              }
 
       assert Policy.settings(policy, "/docs/private/a") ==
-               %{search: false, ai_input: true, ai_train: true, markdown: true}
+               %{
+                 search: false,
+                 ai_input: true,
+                 ai_train: true,
+                 index: true,
+                 robots_tag: [],
+                 markdown: true
+               }
     end
 
     test "an exact path wins over a * of the same length" do
@@ -154,6 +165,86 @@ defmodule Signpost.PolicyTest do
 
       assert {:warning,
               "/guides/* has no examples: the checks find its pages only in the sitemap"} in problems
+    end
+  end
+
+  describe "out of search results" do
+    @defaults [search: true, ai_input: true, ai_train: false]
+
+    test "index: false and robots_tag give a path its X-Robots-Tag, and change no robots.txt line" do
+      plain = Policy.new(defaults: @defaults, paths: [{"/drafts/*", markdown: true}])
+
+      tagged =
+        Policy.new(
+          defaults: @defaults,
+          paths: [
+            {"/drafts/*", markdown: true, index: false, robots_tag: ["googlebot: nosnippet"]},
+            {"/drafts/public", index: true}
+          ]
+        )
+
+      assert Policy.robots(tagged) == Policy.robots(plain)
+      assert Policy.robots_tag(tagged, "/drafts/one") == ["noindex", "googlebot: nosnippet"]
+      # A longer pattern changes only what it names.
+      assert Policy.robots_tag(tagged, "/drafts/public") == ["googlebot: nosnippet"]
+      assert Policy.robots_tag(tagged, "/") == []
+    end
+
+    test "lint: index: false where crawlers may not fetch the page is an error" do
+      policy =
+        Policy.new(
+          defaults: @defaults,
+          paths: [{"/drafts/*", index: false, search: false, examples: ["/drafts/one"]}]
+        )
+
+      assert [{:error, message}] = for({:error, _} = e <- Policy.lint(policy), do: e)
+      assert message =~ "/drafts/*: index: false needs search: true"
+
+      defaults =
+        Policy.new(defaults: [search: false, ai_input: false, ai_train: false, index: false])
+
+      assert Enum.any?(
+               Policy.lint(defaults),
+               &match?({:error, "defaults: index: false" <> _}, &1)
+             )
+    end
+
+    test "lint: index: false under a disallow is not an error: the disallow decides" do
+      policy =
+        Policy.new(
+          defaults: [search: true, ai_input: true, ai_train: false, index: false],
+          disallow: ["/admin/*"]
+        )
+
+      refute Enum.any?(Policy.lint(policy), &match?({:error, _}, &1))
+    end
+
+    test "lint: a directive Google and Bing do not document is a warning" do
+      policy = Policy.new(defaults: @defaults, paths: [{"/", robots_tag: ["noai"]}])
+
+      assert {:warning, ~s(/: robots_tag "noai" is not a directive Google or Bing documents)} in Policy.lint(
+               policy
+             )
+    end
+
+    test "robots_tag must be header values, and noindex for every crawler is index: false" do
+      for {settings, message} <- [
+            {[robots_tag: "nosnippet"], "robots_tag is a list"},
+            {[robots_tag: ["noindex"]], "write index: false"},
+            {[robots_tag: ["none"]], "write index: false"},
+            {[robots_tag: ["nosnippet\nX: y"]], "line break"},
+            {[index: "no"], "index is true or false"}
+          ] do
+        error =
+          assert_raise ArgumentError, fn ->
+            Policy.new(defaults: @defaults, paths: [{"/x", settings}])
+          end
+
+        assert error.message =~ message
+      end
+
+      # For one crawler, it is the owner's choice.
+      assert Policy.new(defaults: @defaults, paths: [{"/x", robots_tag: ["googlebot: noindex"]}])
     end
   end
 

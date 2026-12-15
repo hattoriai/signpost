@@ -27,6 +27,11 @@ defmodule Signpost do
   And it serves `/robots.txt` (`Signpost.Policy.robots/1`) and, when the
   policy names one, `/llms.txt`.
 
+  For each path with `index: false` or `robots_tag:`, it sends
+  `X-Robots-Tag` with every answer: the page's, whatever its status, and
+  its Markdown's (`Signpost.Policy.robots_tag/2`). An `X-Robots-Tag` the
+  app sends itself is kept.
+
   Only a page rendered whole is changed: a 200 response with an HTML
   body. Redirects, errors, files sent with `send_file/3` and chunked
   responses pass through.
@@ -156,14 +161,32 @@ defmodule Signpost do
         text(conn, llms_txt_text(policy.llms_txt), opts)
 
       page = markdown_page(path, policy) ->
-        serve_markdown(conn, page, opts, false)
+        conn |> put_robots_tag(page, policy) |> serve_markdown(page, opts, false)
 
       Signpost.Policy.markdown?(policy, path) ->
-        negotiate(conn, path, opts)
+        conn |> put_robots_tag(path, policy) |> negotiate(path, opts)
 
       true ->
-        conn
+        put_robots_tag(conn, path, policy)
     end
+  end
+
+  # X-Robots-Tag on every answer for the page, before it is sent, after
+  # any the app sends itself.
+  defp put_robots_tag(conn, page, policy) do
+    case Signpost.Policy.robots_tag(policy, page) do
+      [] ->
+        conn
+
+      lines ->
+        register_before_send(conn, &add_robots_tag(&1, lines))
+    end
+  end
+
+  defp add_robots_tag(conn, lines) do
+    existing = get_resp_header(conn, "x-robots-tag")
+    new = for line <- lines, line not in existing, do: {"x-robots-tag", line}
+    %{conn | resp_headers: conn.resp_headers ++ new}
   end
 
   @doc "The Markdown address of the page `conn` asks for, as an absolute URL."

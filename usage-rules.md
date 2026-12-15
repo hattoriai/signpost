@@ -24,6 +24,13 @@ says: Markdown for chosen pages, Link headers, robots.txt and llms.txt.
 - `markdown: true` only on pages that explain something: home, about,
   pricing, docs, FAQ. Not on forms or pages of pictures.
 - `disallow "/admin/*"` for paths no crawler may read.
+- `search: false` does not keep a page out of search results: it only
+  closes it in robots.txt. To keep it out, use `index: false` (with
+  `search: true`), so crawlers fetch the page and read `noindex`.
+- Do not write `noindex` in templates for a page the policy covers: put
+  `index: false` in the policy, and the plug sends it. Other directives
+  go in `robots_tag:`, as `["googlebot: max-snippet:50"]`.
+- Signpost does not write description or Open Graph tags; templates do.
 - Add `import_deps: [:signpost]` to `.formatter.exs`.
 
 ## The plug

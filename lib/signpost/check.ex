@@ -28,6 +28,11 @@ defmodule Signpost.Check do
        group that has rules, never between two `User-agent` lines.
     10. `:llms_txt` - `/llms.txt` starts with an H1 and has H2 sections
         that list links.
+    11. `:indexing` - a page that says `noindex` (in `X-Robots-Tag` or
+        `<meta name="robots">`) is one that crawlers may fetch. A
+        `noindex` that robots.txt hides is never read, and the page's
+        address may still be listed: a warning. This rule is Signpost's
+        own; the agent visibility checker does not have it.
 
   `run/2` takes a fetch function, so the same rules run over HTTP
   (`Signpost.Check.HTTP`, `mix signpost.check`) and in your tests,
@@ -45,10 +50,16 @@ defmodule Signpost.Check do
       `ai_train: false` passes.
     * The rules about the page itself (2 to 8) are skipped on a page the
       policy does not serve as Markdown: it is not one you show agents.
+    * `:indexing` fails where the page says `noindex` and the policy lets
+      search engines list it, where the policy says `index: false` and the
+      page sends no `noindex`, and where a `robots_tag` value of the
+      policy is missing. A `noindex` for one crawler that the policy does
+      not name is a warning.
   """
 
   alias Signpost.Check.Result
   alias Signpost.Robots.Parser
+  alias Signpost.RobotsTag
 
   @type response :: %{
           status: non_neg_integer(),
@@ -75,7 +86,8 @@ defmodule Signpost.Check do
     :link_tag,
     :link_header,
     :content_signal,
-    :llms_txt
+    :llms_txt,
+    :indexing
   ]
 
   @min_text 200
@@ -131,7 +143,7 @@ defmodule Signpost.Check do
 
   # The rules about a page shown to agents. robots.txt, Content-Signal and
   # llms.txt are about the site, and hold on every page.
-  defp markdown_rule?(rule), do: rule not in [:robots, :content_signal, :llms_txt]
+  defp markdown_rule?(rule), do: rule not in [:robots, :content_signal, :llms_txt, :indexing]
 
   @doc "Whether every result passed (warnings and skipped rules pass)."
   @spec passed?([Result.t()]) :: boolean()
@@ -360,6 +372,54 @@ defmodule Signpost.Check do
     end
   end
 
+  # 11
+  defp check(:indexing, %{page: {:ok, response}} = ctx) do
+    path = ctx.uri.path || "/"
+    policy = ctx.policy
+    expected = expected_robots_tag(policy, path)
+    found = found_robots_tag(response, expected)
+    noindex? = RobotsTag.noindex?(found)
+
+    problems =
+      if policy,
+        do: indexing_problems(Signpost.Policy.settings(policy, path), expected, found, path),
+        else: []
+
+    unreadable =
+      if noindex? and not crawlable?(ctx.robots, path),
+        do: [
+          {"#{path} says noindex, but robots.txt keeps crawlers from fetching it, so they " <>
+             "never read it, and may list its address from links", unreadable_fix(policy, path)}
+        ],
+        else: []
+
+    warnings = unreadable ++ unnamed_noindex(policy, expected, found, path)
+
+    cond do
+      problems != [] ->
+        fail(
+          :indexing,
+          Enum.map_join(problems, "; ", &elem(&1, 0)),
+          problems |> Enum.map(&elem(&1, 1)) |> Enum.uniq() |> Enum.join(" ")
+        )
+
+      warnings != [] ->
+        warn(
+          :indexing,
+          Enum.map_join(warnings, "; ", &elem(&1, 0)),
+          warnings |> Enum.map(&elem(&1, 1)) |> Enum.uniq() |> Enum.join(" ")
+        )
+
+      noindex? ->
+        pass(:indexing, "#{path} says noindex, and crawlers may fetch it to read that")
+
+      true ->
+        pass(:indexing, "#{path} may be listed: it says no noindex")
+    end
+  end
+
+  defp check(:indexing, ctx), do: page_failed(:indexing, ctx)
+
   defp markdown_response(url, response) do
     type = header(response, "content-type") || ""
 
@@ -373,6 +433,97 @@ defmodule Signpost.Check do
       else:
         fail(:markdown_url, "#{url} answers #{type}", "Serve it as text/markdown; charset=utf-8.")
   end
+
+  # A noindex for one crawler, which the policy does not say.
+  defp unnamed_noindex(nil, _expected, _found, _path), do: []
+
+  defp unnamed_noindex(_policy, expected, found, path) do
+    if RobotsTag.noindex?(found) do
+      []
+    else
+      for agent <- Map.keys(found),
+          agent != nil,
+          RobotsTag.noindex?(found, agent),
+          not RobotsTag.noindex?(expected, agent),
+          do:
+            {"#{path} says noindex to #{agent}, which the policy does not say",
+             ~s(Add robots_tag: ["#{agent}: noindex"] to the policy's rule for #{path}, or remove it from the page.)}
+    end
+  end
+
+  defp expected_robots_tag(nil, _path), do: %{}
+
+  defp expected_robots_tag(policy, path),
+    do: policy |> Signpost.Policy.robots_tag(path) |> RobotsTag.parse()
+
+  # The directives in the page's X-Robots-Tag headers and its <meta> tags.
+  defp found_robots_tag(response, expected) do
+    from_headers = response |> header_values("x-robots-tag") |> RobotsTag.parse()
+
+    from_meta =
+      with true <- response.status == 200,
+           true <- String.starts_with?(header(response, "content-type") || "", "text/html"),
+           {:ok, document} <- Floki.parse_document(response.body) do
+        RobotsTag.from_meta(document, Enum.reject(Map.keys(expected), &is_nil/1))
+      else
+        _ -> %{}
+      end
+
+    RobotsTag.merge(from_headers, from_meta)
+  end
+
+  defp indexing_problems(settings, expected, found, path),
+    do:
+      noindex_problems(settings, RobotsTag.noindex?(found), path) ++
+        missing_robots_tag(expected, found, path)
+
+  defp noindex_problems(%{index: false}, false = _noindex?, path),
+    do: [
+      {"the policy says index: false, but #{path} sends no noindex",
+       "Serve the page through plug Signpost, which sends X-Robots-Tag: noindex, or add <meta name=\"robots\" content=\"noindex\">."}
+    ]
+
+  defp noindex_problems(%{index: index, search: true}, true = _noindex?, path)
+       when index != false,
+       do: [
+         {"#{path} says noindex, but the policy lets search engines list it",
+          "Remove the noindex from the page, or set index: false for #{path} in the policy if it is meant."}
+       ]
+
+  defp noindex_problems(_settings, _noindex?, _path), do: []
+
+  # The policy's robots_tag directives that the page does not send.
+  defp missing_robots_tag(expected, found, path) do
+    missing =
+      for {agent, directives} <- expected,
+          directive <- directives,
+          directive != "noindex",
+          directive not in RobotsTag.for_agent(found, agent),
+          do: if(agent, do: "#{agent}: #{directive}", else: directive)
+
+    if missing == [],
+      do: [],
+      else: [
+        {"#{path} does not send the policy's X-Robots-Tag #{Enum.join(missing, ", ")}",
+         "Serve the page through plug Signpost, which sends it."}
+      ]
+  end
+
+  # Whether a search engine's crawler may fetch the page, by robots.txt as
+  # served. Googlebot stands for them: it reads User-agent: * unless a
+  # group names it.
+  defp crawlable?({:ok, %{status: 200, body: body}}, path),
+    do: body |> Parser.parse() |> Parser.allowed?("Googlebot", path)
+
+  defp crawlable?(_robots, _path), do: true
+
+  defp unreadable_fix(nil, path),
+    do:
+      "To keep #{path} out of results, let crawlers fetch it in robots.txt, so they read the noindex. If it only has to be private, the noindex does nothing and can go."
+
+  defp unreadable_fix(_policy, path),
+    do:
+      "To keep #{path} out of results, set search: true, index: false for it in the policy: crawlers then fetch it and read noindex. If closing it to crawlers is enough, the noindex does nothing and can go."
 
   defp robots_status(status) when status == 429 or status >= 500,
     do:
