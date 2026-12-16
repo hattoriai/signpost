@@ -70,7 +70,9 @@ And for the site:
 
 Signpost checks every rule of the [agent visibility
 checker](https://agent-visibility-check.netlify.app/) by Evil Martians,
-and holds each page to the policy for its path. On that page you can
+and holds each page to the policy for its path. It adds one rule of its
+own: a page that says `noindex` must be one crawlers may fetch, or they
+never read it. On the checker's page you can
 check any live site by hand, and copy a prompt to fix it.
 
 1. **The policy alone, with nothing running**, in CI before a deploy:
@@ -146,7 +148,8 @@ Or let your coding agent do all of it: `mix signpost.prompt setup --copy`.
 
 ## The policy
 
-Every path has four settings:
+Every path has four settings that the policy must decide, or inherit
+from `defaults`:
 
 | Setting | It says | Read by |
 | --- | --- | --- |
@@ -154,6 +157,14 @@ Every path has four settings:
 | `ai_input` | AI search and answer tools may read it to answer people. | OAI-SearchBot, Claude-SearchBot, PerplexityBot, ChatGPT-User, Claude-User, Perplexity-User and others (`Signpost.Bots.search/0`, `user/0`) |
 | `ai_train` | Models may be trained on it. | GPTBot, ClaudeBot, Google-Extended, Applebot-Extended, CCBot, Bytespider and others (`Signpost.Bots.training/0`), and the `__usage_ai-training` token |
 | `markdown` | Serve it as Markdown too. | Agents that ask for it |
+
+And two that keep a page out of search results, or limit how it is
+shown there. They change no line of `robots.txt`:
+
+| Setting | It says | Sent as |
+| --- | --- | --- |
+| `index` | Search engines may list it in results. `true` unless you say otherwise. | `X-Robots-Tag: noindex` where it is `false` |
+| `robots_tag` | Other directives, for every crawler (`"nosnippet"`) or for one (`"googlebot: max-snippet:50"`). | `X-Robots-Tag` |
 
 `defaults` must set `search`, `ai_input` and `ai_train`. Signpost does
 not choose them for you; the policy will not compile without them.
@@ -177,6 +188,36 @@ does. Tools that fetch a page because a person asked for it
 (ChatGPT-User, Claude-User) may not read `robots.txt` at all. Blocking
 `Google-Extended` stops Gemini training, but not AI Overviews in Google
 Search, which follow Googlebot.
+
+### Out of search results
+
+`search: false` closes a path in `robots.txt`, and that is all it does.
+A search engine that finds a link to a closed page can still list its
+address, without a snippet, because it never fetches the page that would
+say no. To keep a page out of the results, let crawlers fetch it and
+tell them not to list it:
+
+```elixir
+path "/drafts/*", index: false, examples: ["/drafts/welcome"]
+path "/stories/*", robots_tag: ["noimageindex", "googlebot: max-snippet:50"]
+```
+
+The plug sends `X-Robots-Tag: noindex` with every answer under
+`/drafts/`, its Markdown too, and keeps any `X-Robots-Tag` your app
+sends. Google and Bing read `X-Robots-Tag`; other crawlers may not.
+
+The checks hold each side to the other:
+
+* `mix signpost.check --static` reports `index: false` where `search` is
+  false: the `noindex` could never be read.
+* The `indexing` rule fails on a page that says `noindex`, in its header
+  or in `<meta name="robots">`, where the policy lets search engines list
+  it; on a page with `index: false` that sends no `noindex`; and on a page
+  missing a `robots_tag` value. A `noindex` that `robots.txt` hides is a
+  warning, with or without a policy.
+
+Signpost writes no other `<meta>` tags. A page's description, Open Graph
+and Twitter cards are its content; your templates write them.
 
 ## LiveView
 

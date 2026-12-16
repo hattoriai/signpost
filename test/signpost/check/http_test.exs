@@ -34,6 +34,22 @@ defmodule Signpost.Check.HTTPTest do
         end
       end
 
+      test "X-Robots-Tag arrives with every crawler's directives first", %{base: base} do
+        {:ok, response} = Check.HTTP.fetch(:get, base <> "/drafts/one", [{"accept", "text/html"}])
+        values = for {"x-robots-tag", value} <- response.headers, do: value
+
+        # Bandit sends each line; Cowboy joins them into one.
+        assert Enum.join(values, ", ") == "noindex, noimageindex, googlebot: max-snippet:0"
+
+        results =
+          Check.run(base <> "/drafts/one",
+            fetch: &Check.HTTP.fetch/3,
+            policy: Signpost.TestPolicy
+          )
+
+        assert Check.passed?(results), inspect(Enum.reject(results, &(&1.status == :pass)))
+      end
+
       test "every check passes, held to the policy", %{base: base} do
         results =
           Check.run(base <> "/about", fetch: &Check.HTTP.fetch/3, policy: Signpost.TestPolicy)
@@ -66,9 +82,9 @@ defmodule Signpost.Check.HTTPTest do
     Mix.Tasks.Signpost.Check.run(["--policy", "Signpost.TestPolicy", base, "/docs/*"])
     headings = for {:mix_shell, :info, ["\nhttp" <> _ = line]} <- flush(), do: line
     assert [start, private] = headings
-    assert start == "\n#{base}/docs/start  10/10\n"
+    assert start == "\n#{base}/docs/start  11/11\n"
     # Not served as Markdown: only the site's rules apply.
-    assert private == "\n#{base}/docs/private  3/3\n"
+    assert private == "\n#{base}/docs/private  4/4\n"
 
     assert catch_exit(
              Mix.Tasks.Signpost.Check.run([base <> "/contact", "--only", "link_tag", "--prompt"])

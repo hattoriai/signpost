@@ -250,6 +250,33 @@ defmodule SignpostTest do
     end
   end
 
+  describe "X-Robots-Tag" do
+    @lines ["noindex, noimageindex", "googlebot: max-snippet:0"]
+
+    test "goes with the page, its Markdown address and the answer on Accept" do
+      assert get_resp_header(get("/drafts/one"), "x-robots-tag") == @lines
+      assert get_resp_header(get("/drafts/one.md"), "x-robots-tag") == @lines
+
+      markdown = get("/drafts/one", [{"accept", "text/markdown"}])
+      assert [@markdown] = get_resp_header(markdown, "content-type")
+      assert get_resp_header(markdown, "x-robots-tag") == @lines
+    end
+
+    test "goes with every answer on the path, a 404 too" do
+      assert get("/drafts/missing").status == 404
+      assert get_resp_header(get("/drafts/missing"), "x-robots-tag") == @lines
+    end
+
+    test "keeps the app's own" do
+      assert get_resp_header(get("/drafts/own-header"), "x-robots-tag") == ["noarchive" | @lines]
+    end
+
+    test "is not sent where the policy says nothing" do
+      for path <- ["/", "/about", "/about.md", "/stories/one", "/robots.txt"],
+          do: assert(get_resp_header(get(path), "x-robots-tag") == [], path)
+    end
+  end
+
   test "serves robots.txt from the policy, and llms.txt" do
     robots = get("/robots.txt")
     assert ["text/plain" <> _] = get_resp_header(robots, "content-type")

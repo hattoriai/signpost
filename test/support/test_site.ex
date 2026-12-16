@@ -9,6 +9,14 @@ defmodule Signpost.TestPolicy do
   path "/docs/*", markdown: true, ai_train: true, examples: ["/docs/start"]
   path "/docs/private", markdown: false
   path "/stories/*", ai_input: false, examples: ["/stories/one"]
+
+  # Crawled, but kept out of search results, and short in Google's.
+  path "/drafts/*",
+    index: false,
+    markdown: true,
+    robots_tag: ["noimageindex", "googlebot: max-snippet:0"],
+    examples: ["/drafts/one"]
+
   path "/app/:id", markdown: {Signpost.TestSite.AppMarkdown, :render}, examples: ["/app/one"]
   disallow "/admin/*"
 
@@ -80,6 +88,8 @@ defmodule Signpost.TestSite do
   def pages(%Plug.Conn{host: "ana.example.com", path_info: [_story_id]} = conn, _opts),
     do: app_shell(conn)
 
+  def pages(%Plug.Conn{path_info: ["drafts" | rest]} = conn, _opts), do: drafts(conn, rest)
+
   def pages(conn, _opts) do
     case conn.path_info do
       [] ->
@@ -122,6 +132,16 @@ defmodule Signpost.TestSite do
     do: conn |> put_resp_header("location", "/docs/start") |> send_resp(302, "")
 
   defp docs(conn, _other), do: send_resp(conn, 404, "Not found")
+
+  defp drafts(conn, ["one"]), do: html(conn, "Draft", "<h1>A draft</h1>" <> filler())
+
+  defp drafts(conn, ["own-header"]) do
+    conn
+    |> put_resp_header("x-robots-tag", "noarchive")
+    |> html("Draft", "<h1>A draft with its own header</h1>" <> filler())
+  end
+
+  defp drafts(conn, _other), do: send_resp(conn, 404, "Not found")
 
   # What a React app's route sends: no content until JavaScript runs.
   defp app_shell(conn) do
